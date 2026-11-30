@@ -4,6 +4,7 @@
 
 """Tests for error classes"""
 
+import httpx
 import pytest
 
 from reqadence.api.errors import APIError, PermanentAPIError, TransientAPIError
@@ -33,3 +34,11 @@ def test_subclasses_are_catchable_as_api_error(cls):
     assert err.status_code == 500
     with pytest.raises(APIError):
         raise err
+
+
+def test_response_message():
+    """Test that if a response is provided, it is stored and can be accessed."""
+    resp = httpx.Response(404, json={"error": "no entry 9XYZ"})
+    err = PermanentAPIError("https://x/y", 404, response=resp)
+    assert err.response is resp
+    assert err.response.json() == {"error": "no entry 9XYZ"}

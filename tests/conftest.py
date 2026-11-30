@@ -5,6 +5,7 @@
 import os
 
 import pytest
+from loguru import logger
 
 from reqadence import enable_logging
 
@@ -28,3 +29,12 @@ def sleep_recorder():
             self.calls.append(delay)
 
     return _Recorder()
+
+
+@pytest.fixture
+def log_lines():
+    """Every log line reqadence writes during the test, at any level."""
+    lines: list[str] = []
+    sink = logger.add(lambda message: lines.append(str(message)), level=0)
+    yield lines
+    logger.remove(sink)
