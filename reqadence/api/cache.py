@@ -201,8 +201,15 @@ class AlwaysCachePolicy(CachePolicy):
             def apply(self, item: Response, body: bytes | None) -> bool:
                 """
                 Cache only if the HTTP status code is in the cacheable
-                status codes set.
+                status codes set, and the response is not an HTML page.
                 """
+                content_type = (
+                    item.headers.get("content-type")
+                    or item.headers.get("Content-Type")
+                    or ""
+                )
+                if content_type.split(";")[0].strip().lower() == "text/html":
+                    return False
                 return item.status_code in codes
 
         return FilterPolicy(
