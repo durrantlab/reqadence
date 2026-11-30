@@ -57,3 +57,11 @@ def test_backoff_delay_seed():
     assert [a.backoff_delay(i) for i in range(1, 6)] == [
         b.backoff_delay(i) for i in range(1, 6)
     ]
+
+
+@pytest.mark.parametrize("field", ["initial_backoff", "max_backoff", "backoff_factor"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_non_finite_values_rejected(field, value):
+    """Test that NaN or infinite backoff values are rejected."""
+    with pytest.raises(ValueError):
+        RetryPolicy(**{field: value})

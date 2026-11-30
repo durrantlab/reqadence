@@ -5,6 +5,7 @@
 
 """Retry configuration for asynchronous API requests."""
 
+import math
 import random
 from dataclasses import dataclass, field
 
@@ -29,8 +30,7 @@ class RetryPolicy:
 
     """Multiplier factor applied to the backoff with each consecutive attempt. Must be >= 1.0."""
 
-    retryable_status_codes: frozenset[int] = frozenset({429, 500, 502, 503, 504})
-
+    retryable_status_codes: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
     """HTTP status codes that should trigger a retry instead of returning immediate failure."""
 
     random_gen: random.Random = field(
@@ -47,6 +47,10 @@ class RetryPolicy:
         """
         if self.max_attempts < 1:
             raise ValueError(f"max_attempts must be >= 1, got {self.max_attempts}")
+        for name in ("initial_backoff", "max_backoff", "backoff_factor"):
+            value: float = getattr(self, name)
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be a finite number, got {value}")
         if self.initial_backoff < 0.0:
             raise ValueError(
                 f"initial_backoff must be >= 0.0, got {self.initial_backoff}"
