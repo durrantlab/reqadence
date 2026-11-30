@@ -7,7 +7,12 @@
 import httpx
 import pytest
 
-from reqadence.api.errors import APIError, PermanentAPIError, TransientAPIError
+from reqadence.api.errors import (
+    APIError,
+    PermanentAPIError,
+    ResponseParseError, 
+    TransientAPIError,
+)
 
 
 def test_message_includes_status_when_present():
@@ -37,8 +42,20 @@ def test_subclasses_are_catchable_as_api_error(cls):
 
 
 def test_response_message():
-    """Test that if a response is provided, it is stored and can be accessed."""
+    """Test that the response message is included in the error message if available."""
     resp = httpx.Response(404, json={"error": "no entry 9XYZ"})
     err = PermanentAPIError("https://x/y", 404, response=resp)
     assert err.response is resp
     assert err.response.json() == {"error": "no entry 9XYZ"}
+
+
+def test_response_defaults_to_none():
+    assert APIError("https://x/y", 500).response is None
+
+
+def test_response_parse_error_classification():
+    """ResponseParseError is a PermanentAPIError and an APIError, and carries the response."""
+    resp = httpx.Response(200, content=b"not json")
+    err = ResponseParseError("https://x/y", 200, response=resp)
+    assert isinstance(err, PermanentAPIError) and isinstance(err, APIError)
+    assert err.response is resp

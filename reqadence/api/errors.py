@@ -34,3 +34,9 @@ class PermanentAPIError(APIError):
 class TransientAPIError(APIError):
     """Retries have been exhausted, the API transport failed, or a non-idempotent
     request (POST) failed after it may already have been processed and was not resent."""
+
+
+class ResponseParseError(PermanentAPIError):
+    """The server gave a successful response, but the body couldn't be used for example,
+    malformed JSON or XML, or an HTML page instead of data, an unsupported encoding, or (with
+    `decode_errors="strict"`) invalid UTF-8. `response` holds the raw response, and the original exception is chained."""
