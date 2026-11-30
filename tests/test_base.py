@@ -155,7 +155,7 @@ async def test_default_headers():
     async with _bare(ClientConfig(response_format=APIResponseType.JSON)) as api:
         assert api._default_headers()["accept"] == "application/json"
     async with _bare(ClientConfig(response_format=APIResponseType.XML)) as api:
-        assert api._default_headers()["accept"] == "application/xml"
+        assert api._default_headers()["accept"] == "application/xml, text/xml"
 
 
 async def test_default_headers_merge():

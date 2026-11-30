@@ -8,6 +8,9 @@ Implementation for HTTP response caching policies allowing for flexible caching
 strategies in API clients.
 """
 
+import hashlib
+import json
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -25,6 +28,53 @@ from hishel import (
 )
 from hishel.httpx import AsyncCacheTransport
 
+from reqadence.api.base import CREDENTIAL_HEADERS
+
+
+class _RestoreTimeout(httpx.AsyncBaseTransport):
+    """Ensure the client timeout attached to requests."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport, timeout: httpx.Timeout) -> None:
+        self._inner: httpx.AsyncBaseTransport = inner
+        self._timeout: dict[str, float | None] = timeout.as_dict()
+
+    @override
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        _ = request.extensions.setdefault("timeout", dict(self._timeout))
+        return await self._inner.handle_async_request(request)
+
+    @override
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+class _AddCredentials(httpx.AsyncBaseTransport):
+    """Attach the client's credential headers to outgoing requests only for the specified origin."""
+
+    def __init__(
+        self,
+        inner: httpx.AsyncBaseTransport,
+        credentials: dict[str, str],
+        origin: tuple[str, str, int | None],
+    ) -> None:
+        """Initialize the transport with the underlying transport, credentials, and origin."""
+        self._inner: httpx.AsyncBaseTransport = inner
+        self._credentials: dict[str, str] = credentials
+        self._origin: tuple[str, str, int | None] = origin
+
+    @override
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        """Attach credential headers to the request if it's going to the correct origin."""
+        url = request.url
+        if (url.scheme, url.host, url.port) == self._origin:
+            request.headers.update(self._credentials)
+        return await self._inner.handle_async_request(request)
+
+    @override
+    async def aclose(self) -> None:
+        """Close the underlying transport."""
+        await self._inner.aclose()
+
 
 @dataclass(slots=True, frozen=True)
 class CachePolicy(ABC):
@@ -34,12 +84,10 @@ class CachePolicy(ABC):
     """Default time-to-live (TTL) in seconds for cached responses. 
         Default is 3600 sec (i.e., 1 hr)"""
 
-    supported_methods: frozenset[str] = frozenset({"GET", "HEAD"})
-    """HTTP methods that are eligible for caching. Default is GET and HEAD."""
-
     database_path: str = ".cache/hishel/hishel_cache.db"
     """Path to the SQLite database file used for caching.
-    Default is .cache/hishel/hishel_cache.db"""
+    Default is .cache/hishel/hishel_cache.db. Clients that send credential headers
+    use their own file beside it."""
 
     @abstractmethod
     def _build_hishel_policy(self) -> SpecificationPolicy | FilterPolicy:
@@ -61,18 +109,39 @@ class CachePolicy(ABC):
         """
 
         cache_policy = self._build_hishel_policy()
-        storage = AsyncSqliteStorage(
-            database_path=self.database_path,
-            default_ttl=self.default_ttl,
-        )
 
         def factory(**kwargs: Any) -> httpx.AsyncClient:  # pyright: ignore[reportAny, reportExplicitAny]
+            upstream = next_transport or httpx.AsyncHTTPTransport()
+            headers = httpx.Headers(kwargs.pop("headers", None))  # pyright: ignore[reportAny]
+            credentials = {n: headers[n] for n in CREDENTIAL_HEADERS if n in headers}
+            for name in credentials:
+                del headers[name]
+            database_path = self.database_path
+            if credentials:
+                digest = hashlib.sha256(
+                    json.dumps(sorted(credentials.items())).encode()
+                ).hexdigest()[:16]
+                root, ext = os.path.splitext(self.database_path)
+                database_path = f"{root}.{digest}{ext}"
+                base = httpx.URL(kwargs.get("base_url", ""))  # pyright: ignore[reportAny]
+                upstream = _AddCredentials(
+                    upstream, credentials, (base.scheme, base.host, base.port)
+                )
+
+            storage = AsyncSqliteStorage(
+                database_path=database_path,
+                default_ttl=self.default_ttl,
+            )
             transport = AsyncCacheTransport(
-                next_transport=next_transport or httpx.AsyncHTTPTransport(),
+                next_transport=_RestoreTimeout(
+                    upstream,
+                    httpx.Timeout(kwargs.get("timeout", httpx.Timeout(5.0))),  # pyright: ignore[reportAny]
+                ),
                 storage=storage,
                 policy=cache_policy,
             )
-            return httpx.AsyncClient(transport=transport, **kwargs)  # pyright: ignore[reportAny]
+
+            return httpx.AsyncClient(transport=transport, headers=headers, **kwargs)  # pyright: ignore[reportAny]
 
         return factory
 
@@ -89,7 +158,7 @@ class RFCCachePolicy(CachePolicy):
     def _build_hishel_policy(self) -> SpecificationPolicy:
 
         return SpecificationPolicy(
-            cache_options=CacheOptions(supported_methods=list(self.supported_methods))
+            cache_options=CacheOptions(supported_methods=["GET"])
         )
 
 
@@ -102,7 +171,6 @@ class AlwaysCachePolicy(CachePolicy):
     @override
     def _build_hishel_policy(self) -> FilterPolicy:
 
-        methods = frozenset(m.upper() for m in self.supported_methods)
         codes = frozenset(self.cacheable_status_codes)
 
         class _MethodFilter(BaseFilter[Request]):
@@ -113,8 +181,8 @@ class AlwaysCachePolicy(CachePolicy):
 
             @override
             def apply(self, item: Request, body: bytes | None) -> bool:
-                """Cache only if the HTTP method is in the supported methods set."""
-                return item.method.upper() in methods
+                """Cache only GET requests."""
+                return item.method.upper() == "GET"
 
         class _StatusFilter(BaseFilter[Response]):
             @override
