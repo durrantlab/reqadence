@@ -4,11 +4,14 @@
 
 """Tests for API base class and helpers."""
 
+import asyncio
 import random
+import time
 from dataclasses import FrozenInstanceError
 
 import httpx
 import pytest
+from aiolimiter import AsyncLimiter
 
 from reqadence.api.base import (
     DEFAULT_RATE_PER_SECOND,
@@ -16,11 +19,14 @@ from reqadence.api.base import (
     BaseAPI,
     ClientConfig,
     _Action,
+    gather_settled,
 )
-from reqadence.api.errors import PermanentAPIError, TransientAPIError
+from reqadence.api.errors import APIError, PermanentAPIError, TransientAPIError
 from reqadence.api.retry import RetryPolicy
 
 _BASE_URL = "https://example.test"
+
+SECRET = "sk-test-0123456789"
 
 
 class _CountingHandler:
@@ -36,13 +42,21 @@ class _CountingHandler:
 
 
 def _fail_then_succeed(
-    fail_times: int, status: int = 429, *, headers=None
+    fail_times: int, status: int | type[Exception] = 429, *, headers=None
 ) -> _CountingHandler:
-    """Return `status` for the first `fail_times` calls, then 200."""
+    """Fail the first `fail_times` calls, then return 200.
+    Args:
+        fail_times: The number of times to fail before succeeding.
+        status: The HTTP status to return, or an httpx exception class to raise.
+        headers: The headers to include in the response.
+    Returns:
+        A _CountingHandler that implements the behavior."""
 
-    def respond(n: int, _request: httpx.Request) -> httpx.Response:
+    def respond(n: int, request: httpx.Request) -> httpx.Response:
         if n <= fail_times:
-            return httpx.Response(status, headers=headers)
+            if isinstance(status, int):
+                return httpx.Response(status, headers=headers)
+            raise status("simulated transport failure", request=request)
         return httpx.Response(200, json={"ok": True})
 
     return _CountingHandler(respond)
@@ -307,3 +321,328 @@ async def test_context_manager_enters_self_and_closes():
         assert entered is api
         assert api._client.is_closed is False
     assert api._client.is_closed is True
+
+
+def test_authorization_leakage():
+    """Test that the authorization header is not leaked in the repr of ClientConfig."""
+    assert SECRET not in repr(
+        ClientConfig(headers={"authorization": f"Bearer {SECRET}"})
+    )
+
+
+async def test_logs_credential_leakage(sleep_recorder, log_lines):
+    """Test that the authorization header is not leaked in logs when a request fails."""
+
+    def respond(n: int, request: httpx.Request) -> httpx.Response:
+        if n == 1:
+            raise httpx.ConnectError("refused", request=request)
+        if n == 2:
+            return httpx.Response(503, headers={"retry-after": "nonsense"})
+        return httpx.Response(404, json={"error": "not found"})
+
+    cfg = ClientConfig(
+        headers={"Authorization": f"Bearer {SECRET}"},
+        retry_policy=RetryPolicy(random_gen=random.Random(0)),
+    )
+    with pytest.raises(PermanentAPIError):
+        async with _api(
+            _CountingHandler(respond), config=cfg, sleep=sleep_recorder
+        ) as api:
+            await api._get("entry/1", params={"api_key": SECRET})
+    assert log_lines, "expected retry and failure logs"
+    assert not any(SECRET in line for line in log_lines)
+
+
+@pytest.mark.parametrize(
+    "location, key_kept",
+    [
+        ("https://other.test/end", False),
+        ("http://example.test/end", False),
+        ("/end", True),
+    ],
+)
+async def test_credentials_url_behavior(location, key_kept):
+    """Test that credentials are only sent to the same origin or relative URLs, not to other domains."""
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"location": location})
+        seen.update(request.headers)
+        return httpx.Response(200)
+
+    cfg = ClientConfig(
+        headers={"Authorization": f"Bearer {SECRET}", "X-Api-Key": SECRET}
+    )
+    async with _api(handler, config=cfg) as api:
+        await api._get("start")
+    assert seen, "redirect was not followed"
+    assert ("x-api-key" in seen) is key_kept
+    assert ("authorization" in seen) is key_kept
+
+
+async def test_default_headers_merge_ignores_case():
+    """Test headers are case-insensitive when merging user-specified headers with default headers."""
+    async with _bare(ClientConfig(headers={"Accept": "text/plain"})) as api:
+        assert api._default_headers() == {"accept": "text/plain"}
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("inf", "backoff"),
+        ("nan", "backoff"),
+        ("-5", "backoff"),
+        ("Wed, 21 Oct 2026 07:28:00 GMT", "backoff"),
+        ("3600", 30.0),
+    ],
+)
+async def test_retry_after_parsing(value, expected):
+    """Test the retry after parsing behavior"""
+    mirror = RetryPolicy(random_gen=random.Random(42))
+    cfg = ClientConfig(
+        retry_policy=RetryPolicy(random_gen=random.Random(42), max_backoff=30.0)
+    )
+    async with _bare(cfg) as api:
+        delay = api._retry_delay(
+            httpx.Response(503, headers={"retry-after": value}), attempt=1
+        )
+    assert delay == (mirror.backoff_delay(1) if expected == "backoff" else expected)
+
+
+@pytest.mark.parametrize(
+    "failure, resent",
+    [
+        (httpx.ReadTimeout, False),
+        (httpx.RemoteProtocolError, False),
+        (500, False),
+        (503, False),
+        (httpx.ConnectError, True),
+        (httpx.PoolTimeout, True),
+        (429, True),
+    ],
+)
+async def test_post_retry_rules(sleep_recorder, failure, resent):
+    """Test that POST requests are resent only for certain transient errors."""
+    handler = _fail_then_succeed(1, failure)
+    async with _client(handler, sleep_recorder) as api:
+        if resent:
+            assert (await api._post("jobs", json={"a": 1})).status_code == 200
+        else:
+            with pytest.raises(TransientAPIError):
+                await api._post("jobs", json={"a": 1})
+    assert handler.calls["n"] == (2 if resent else 1)
+
+
+async def test_idempotent_post_behavior(sleep_recorder):
+    """Test that idempotent POST requests are resent on failure."""
+    handler = _fail_then_succeed(1, 503)
+    async with _client(handler, sleep_recorder) as api:
+        resp = await api._post("search", json={"q": "x"}, idempotent=True)
+    assert resp.status_code == 200 and handler.calls["n"] == 2
+
+
+@pytest.mark.parametrize(
+    "method, resent", [("POST", False), ("GET", True), ("PUT", True), ("DELETE", True)]
+)
+async def test_request_idempotency_inference(sleep_recorder, method, resent):
+    """Test that the _request method infers idempotency based on the HTTP method and retries accordingly."""
+    handler = _fail_then_succeed(1, 503)
+    async with _client(handler, sleep_recorder) as api:
+        if resent:
+            assert (await api._request(method, "thing")).status_code == 200
+        else:
+            with pytest.raises(TransientAPIError):
+                await api._request(method, "thing")
+    assert handler.calls["n"] == (2 if resent else 1)
+
+
+async def test_error_reporting(sleep_recorder, log_lines):
+    """Test that error causes are reported correctly."""
+
+    def respond(n: int, request: httpx.Request) -> httpx.Response:
+        if n == 1:
+            raise httpx.ConnectError("booo", request=request)
+        return httpx.Response(503)
+
+    with pytest.raises(TransientAPIError) as exc:
+        async with _client(
+            _CountingHandler(respond), sleep_recorder, max_attempts=3
+        ) as api:
+            await api._get("thing")
+    assert exc.value.status_code == 503 and exc.value.__cause__ is None
+    final = [line for line in log_lines if "attempts failed" in line]
+    assert final and "booo" not in final[-1]
+
+
+@pytest.mark.parametrize("last_failure", ["503", "connect_error"])
+async def test_error_tracing(sleep_recorder, last_failure):
+    """Test that the last failure is preserved in the TransientAPIError."""
+    handler = (
+        _fail_then_succeed(99, 503) if last_failure == "503" else _raise_connect_error()
+    )
+    with pytest.raises(TransientAPIError) as exc:
+        async with _client(handler, sleep_recorder, max_attempts=2) as api:
+            await api._get("thing")
+    if last_failure == "503":
+        assert exc.value.response is not None and exc.value.response.status_code == 503
+    else:
+        assert exc.value.response is None
+        assert isinstance(exc.value.__cause__, httpx.ConnectError)
+
+
+async def test_permanent_error_keeps_response(sleep_recorder):
+    """Test that PermanentAPIError preserves the response object for inspection."""
+    handler = _CountingHandler(
+        lambda n, r: httpx.Response(404, json={"error": "no entry 9XYZ"})
+    )
+    with pytest.raises(PermanentAPIError) as exc:
+        async with _client(handler, sleep_recorder) as api:
+            await api._get("entry/9XYZ")
+    assert exc.value.response is not None
+    assert exc.value.response.json() == {"error": "no entry 9XYZ"}
+
+
+async def test_rate_limiter_pacing():
+    """Test that the rate limiter enforces the expected pacing of requests."""
+    api = _api(lambda r: httpx.Response(200, json={}))
+    api.rate_limiter = AsyncLimiter(4, 0.2)
+    async with api:
+        start = time.perf_counter()
+        await asyncio.gather(*(api._get(f"item/{i}") for i in range(12)))
+    assert time.perf_counter() - start >= 0.3
+
+
+async def test_gather_settled_behavior(sleep_recorder):
+    """Test that gather_settled collects results and exceptions from multiple concurrent calls correctly."""
+
+    def respond(n: int, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/bad":
+            return httpx.Response(404)
+        return httpx.Response(200, json={"path": request.url.path})
+
+    async with _client(_CountingHandler(respond), sleep_recorder) as api:
+        results = await gather_settled(
+            api._get_json("a"), api._get_json("bad"), api._get_json("c")
+        )
+    assert results[0] == {"path": "/a"}
+    assert isinstance(results[1], PermanentAPIError) and results[1].status_code == 404
+    assert results[2] == {"path": "/c"}
+
+
+async def test_gather_settled_non_api_errors():
+    """Test that gather_settled still raises exceptions that are not API errors."""
+
+    async def buggy() -> None:
+        raise RuntimeError("a bug, not an API failure")
+
+    with pytest.raises(RuntimeError):
+        await gather_settled(buggy())
+
+
+async def test_gather_settled_concurrent_load(sleep_recorder):
+    """Test that gather_settled can handle a large number of concurrent requests where failed ones are handled correctly."""
+
+    def respond(n: int, request: httpx.Request) -> httpx.Response:
+        i = int(request.url.path.rsplit("/", 1)[1])
+        return httpx.Response(404 if i % 10 == 0 else 200, json={"i": i})
+
+    api = _client(_CountingHandler(respond), sleep_recorder)
+    api.rate_limiter = AsyncLimiter(10_000, 1)  # don't throttle the load test
+    async with api:
+        results = await gather_settled(
+            *(api._get_json(f"item/{i}") for i in range(200))
+        )
+    assert sum(isinstance(r, APIError) for r in results) == 20
+    assert [r["i"] for r in results if not isinstance(r, APIError)] == [
+        i for i in range(200) if i % 10
+    ]
+
+
+async def test_concurrent_retries_behavior(sleep_recorder):
+    """Test that concurrent requests with retries behave correctly and each request is retried independently based on its own failure count."""
+    sends: dict[int, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        i = int(request.url.path.rsplit("/", 1)[1])
+        sends[i] = sends.get(i, 0) + 1
+        if sends[i] <= i % 3:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"i": i})
+
+    api = _client(handler, sleep_recorder)
+    api.rate_limiter = AsyncLimiter(10_000, 1)  # don't throttle the load test
+    async with api:
+        results = await gather_settled(
+            *(api._get_json(f"item/{i}") for i in range(200))
+        )
+    assert [r["i"] for r in results] == list(range(200))
+    assert all(sends[i] == i % 3 + 1 for i in range(200))
+
+
+@pytest.mark.parametrize("path", ["entry/1", "/entry/1"])
+async def test_paths_join_the_base_path(path):
+    """Test that BaseAPI correctly joins relative paths to the base URL, regardless of leading slashes."""
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        return httpx.Response(200)
+
+    async with BaseAPI(
+        "https://example.test/api/v1", client_factory=_mock_factory(handler)
+    ) as api:
+        await api._get(path)
+    assert seen["path"] == "/api/v1/entry/1"
+
+
+_ENTITY_XML = (
+    b'<?xml version="1.0"?><!DOCTYPE l [<!ENTITY a "aaaaaaaaaa">'
+    + b"".join(
+        f'<!ENTITY {chr(98 + i)} "{("&" + chr(97 + i) + ";") * 10}">'.encode()
+        for i in range(9)
+    )
+    + b"]><l>&j;</l>"
+)
+
+
+@pytest.mark.parametrize(
+    "content, expected_id",
+    [
+        (b"<entry><id>6OAV</id></entry>", "6OAV"),
+        (b"<entry><id>6OAV</entry>", None),  # broken structure
+        (b"", None),  # empty body
+        (b"<html><body>Service down<br></body></html>", None),  # HTML error page
+        (
+            b'<!DOCTYPE r [<!ENTITY x SYSTEM "file:///etc/passwd">]><r>&x;</r>',
+            None,
+        ),  # XXE
+        (_ENTITY_XML, None),  # billion laughs
+    ],
+)
+async def test_get_xml(sleep_recorder, content, expected_id):
+    """Test that BaseAPI parses XML correctly and handles malformed or malicious content safely."""
+    async with _client(
+        lambda r: httpx.Response(200, content=content), sleep_recorder
+    ) as api:
+        root = await api._get_xml("thing")
+    assert (root.findtext("id") if root is not None else None) == expected_id
+
+
+@pytest.mark.parametrize("parse", ["json", "xml"])
+async def test_parsing_of_malformed_content(sleep_recorder, parse):
+    """A Latin-1 byte in a UTF-8 body is replaced; the rest of the data survives."""
+    if parse == "json":
+        content, read = b'{"names": ["aspirin", "M\xfcller"]}', lambda d: d["names"]
+    else:
+        content, read = (
+            b"<names><n>aspirin</n><n>M\xfcller</n></names>",
+            lambda r: [n.text for n in r],
+        )
+    async with _client(
+        lambda r: httpx.Response(200, content=content), sleep_recorder
+    ) as api:
+        data = await (
+            api._get_json("thing") if parse == "json" else api._get_xml("thing")
+        )
+    assert data is not None and read(data) == ["aspirin", "M\ufffdller"]
