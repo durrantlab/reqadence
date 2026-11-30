@@ -5,10 +5,11 @@
 """Tests for retry behavior."""
 
 import random
+from datetime import UTC, datetime
 
 import pytest
 
-from reqadence.api.retry import RetryPolicy
+from reqadence.api.retry import RetryPolicy, parse_retry_after
 
 
 def test_invalid_config_raises():
@@ -65,3 +66,39 @@ def test_non_finite_values_rejected(field, value):
     """Test that NaN or infinite backoff values are rejected."""
     with pytest.raises(ValueError):
         RetryPolicy(**{field: value})
+
+
+def test_backoff_ceiling_overflow_behavior():
+    """Test that _backoff_ceiling handles never overflow."""
+    p = RetryPolicy()
+    assert p._backoff_ceiling(2_000) == p.max_backoff
+    assert 0.0 <= p.backoff_delay(10_000) <= p.max_backoff
+    assert RetryPolicy(backoff_factor=1e300)._backoff_ceiling(3) == 30.0
+    assert RetryPolicy(initial_backoff=0.0)._backoff_ceiling(2_000) == 0.0
+    tiny = RetryPolicy(initial_backoff=1e-300, backoff_factor=10.0, max_backoff=1e20)
+    assert tiny._backoff_ceiling(320) == pytest.approx(1e19)
+
+
+_NOW = datetime(2026, 11, 30, 12, 0, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("120", 120.0),
+        ("2.5", 2.5),
+        ("0", 0.0),
+        ("Mon, 30 Nov 2026 12:01:30 GMT", 90.0),
+        ("Monday, 30-Nov-26 12:01:30 GMT", 90.0),
+        ("Mon Nov 30 12:01:30 2026", 90.0),
+        ("Mon, 30 Nov 2026 11:00:00 GMT", 0.0),
+        ("-5", None),
+        ("inf", None),
+        ("nan", None),
+        ("soon", None),
+        ("", None),
+    ],
+)
+def test_retry_after_parsing(value, expected):
+    """Test that the retry-after header is parsed correctly"""
+    assert parse_retry_after(value, now=_NOW) == expected

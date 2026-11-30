@@ -5,9 +5,11 @@
 
 """Retry configuration for asynchronous API requests."""
 
+import email.utils
 import math
 import random
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 
 @dataclass(slots=True)
@@ -24,7 +26,8 @@ class RetryPolicy:
 
     max_backoff: float = 30.0
 
-    """Upper limit for delay time in seconds on any single retry attempt."""
+    """Upper limit in seconds for any single wait and how long a
+    server may ask the client to wait (Retry-After). A server asking for longer raises TransientAPIError instead of retrying early."""
 
     backoff_factor: float = 2.0
 
@@ -73,10 +76,18 @@ class RetryPolicy:
         Return:
             The capped exponential time in seconds for the given attempt.
         """
-        return min(
-            self.max_backoff,
-            self.initial_backoff * (self.backoff_factor ** (attempt - 1)),
-        )
+        if self.initial_backoff == 0.0:
+            return 0.0
+        try:
+            growth = self.backoff_factor ** (attempt - 1)
+        except OverflowError:
+            log_ceiling = math.log(self.initial_backoff) + (attempt - 1) * math.log(
+                self.backoff_factor
+            )
+            if log_ceiling >= math.log(self.max_backoff):
+                return self.max_backoff
+            return math.exp(log_ceiling)
+        return min(self.max_backoff, self.initial_backoff * growth)
 
     def backoff_delay(self, attempt: int) -> float:
         """Return the total backoff delay for a given retry attempt using full jitter
@@ -89,3 +100,28 @@ class RetryPolicy:
                 backoff for the given attempt.
         """
         return self.random_gen.uniform(0, self._backoff_ceiling(attempt))
+
+
+def parse_retry_after(value: str, *, now: datetime | None = None) -> float | None:
+    """Return a Retry-After value as seconds to wait (>= 0), or None if unusable.
+
+    Args:
+        value: The header value with either delay-seconds ("120") or an HTTP date
+            ("Wed, 21 Oct 2026 07:28:00 GMT", plus the obsolete RFC 850 and asctime
+            forms). A past date is treated as 0 seconds. Non-numeric, non-date values are rejected.
+        now: The current time, for tests. Defaults to now in UTC.
+    """
+    try:
+        seconds = float(value)
+    except ValueError:
+        pass
+    else:
+        return seconds if math.isfinite(seconds) and seconds >= 0 else None
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    current = now if now is not None else datetime.now(UTC)
+    return max(0.0, (when - current).total_seconds())
