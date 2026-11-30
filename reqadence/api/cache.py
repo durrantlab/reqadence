@@ -86,8 +86,8 @@ class CachePolicy(ABC):
 
     database_path: str = ".cache/hishel/hishel_cache.db"
     """Path to the SQLite database file used for caching.
-    Default is .cache/hishel/hishel_cache.db. Clients that send credential headers
-    use their own file beside it."""
+    Default is .cache/hishel/hishel_cache.db. Clients that send credential headers,
+    or different Accept headers, use their own file beside it."""
 
     @abstractmethod
     def _build_hishel_policy(self) -> SpecificationPolicy | FilterPolicy:
@@ -117,13 +117,20 @@ class CachePolicy(ABC):
             for name in credentials:
                 del headers[name]
             database_path = self.database_path
-            if credentials:
-                digest = hashlib.sha256(
-                    json.dumps(sorted(credentials.items())).encode()
-                ).hexdigest()[:16]
+            variant = sorted(credentials.items())
+            accept = headers.get("accept", "")
+            if accept not in ("", "application/json"):
+                variant.append(("accept", accept))
+            if variant:
+                digest = hashlib.sha256(json.dumps(variant).encode()).hexdigest()[:16]
                 root, ext = os.path.splitext(self.database_path)
                 database_path = f"{root}.{digest}{ext}"
-                base = httpx.URL(kwargs.get("base_url", ""))  # pyright: ignore[reportAny]
+            if credentials:
+                base = httpx.URL(kwargs.get("base_url") or "")  # pyright: ignore[reportAny]
+                if not base.host:
+                    raise ValueError(
+                        "A cached client with credential headers needs a base_url thus credentials are only sent to that host."
+                    )
                 upstream = _AddCredentials(
                     upstream, credentials, (base.scheme, base.host, base.port)
                 )
