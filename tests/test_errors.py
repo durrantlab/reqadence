@@ -10,7 +10,7 @@ import pytest
 from reqadence.api.errors import (
     APIError,
     PermanentAPIError,
-    ResponseParseError, 
+    ResponseParseError,
     TransientAPIError,
 )
 

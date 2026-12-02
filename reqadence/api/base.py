@@ -9,25 +9,26 @@ retry and rate limiting.
 """
 
 import asyncio
-import json as jsonlib
 import math
 import xml.etree.ElementTree as ET
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import TracebackType
-from typing import Self, cast, override
+from typing import Any, Literal, Self, cast, override  # Literal: FIX-25; Any: FIX-29
 
 import httpx
 from aiolimiter import AsyncLimiter
 from loguru import logger
 
+from reqadence.api import parsing  # FIX-29
 from reqadence.api.errors import (
     APIError,
     PermanentAPIError,
+    ResponseParseError,
     TransientAPIError,
 )
-from reqadence.api.retry import RetryPolicy
+from reqadence.api.retry import RetryPolicy, parse_retry_after  # FIX-31
 
 
 class APIResponseType(StrEnum):
@@ -62,14 +63,49 @@ CREDENTIAL_HEADERS: frozenset[str] = frozenset(
 """Lower-case header names that carry credentials."""
 
 
+PUBLIC_HEADERS: frozenset[str] = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "user-agent",
+        "cache-control",
+        "pragma",
+    }
+)
+"""Lower-case names of configured headers that may go to any origin and be stored in
+the cache. Every other configured header is treated as private: sent only to base_url's origin,
+kept out of the cache, and part of the cache file's partition key."""
+
+
+def private_header_names(names: Iterable[str]) -> frozenset[str]:
+    """Separate the private headers from the public ones, for use in _drop_credentials.
+    Args:
+        names: Header names to filter.
+    Returns:
+        Lower-case names of headers that are not in PUBLIC_HEADERS.
+    """
+    return frozenset(name.lower() for name in names) - PUBLIC_HEADERS
+
+
 _IDEMPOTENT_METHODS: frozenset[str] = frozenset(
     {"GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"}
 )
+"""HTTP methods that are considered idempotent and safe to retry without risk of side effects."""
+
 _NOT_SENT_ERRORS: tuple[type[httpx.RequestError], ...] = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
     httpx.PoolTimeout,
 )
+"""RequestError subclasses that indicate the request never reached the server, so it can be retried safely."""
+
+
+_CANNOT_SUCCEED_ERRORS: tuple[type[httpx.RequestError], ...] = (
+    httpx.UnsupportedProtocol,
+    httpx.TooManyRedirects,
+)
+"""RequestError subclasses that are reported as PermanentAPIError at once, not retried."""
 
 type JSONValue = (
     str | int | float | bool | None | dict[str, "JSONValue"] | list["JSONValue"]
@@ -81,15 +117,6 @@ type QueryParams = dict[str, str | int | float | bool | None]
 """Alias for query parameters to allow type hinting of query parameters in requests."""
 
 
-def _parse_retry_after(value: str) -> float | None:
-    """Return a Retry-After value in seconds (>= 0), or None if unusable."""
-    try:
-        seconds = float(value)
-    except ValueError:
-        return None
-    return seconds if math.isfinite(seconds) and seconds >= 0 else None
-
-
 @dataclass(frozen=True, slots=True)
 class ClientConfig:
     """Configuration for a BaseAPI client.
@@ -99,7 +126,8 @@ class ClientConfig:
     """
 
     response_format: APIResponseType = APIResponseType.JSON
-    """Expected response format used to set the Accept header."""
+    """Expected response format used to set the Accept header. The plain strings
+    "json" and "xml" are accepted too."""
 
     timeout: float = 30.0
     """Per-request timeout in seconds. Must be > 0."""
@@ -111,10 +139,36 @@ class ClientConfig:
     """Extra allowed headers merged over the defaults (e.g. a contact User-Agent
     or Authorization). """
 
+    decode_errors: Literal["strict", "replace"] = "strict"
+    """Configure how `_get_json` / `_get_xml` handle invalid UTF-8: "strict" raises
+    `ResponseParseError` when invalid UTF-8 is encountered, "replace" substitutes U+FFFD and logs a warning."""
+
+    total_timeout: float | None = None
+    """Upper limit in seconds for one whole call, all attempts and waits included. Default None (no limit). When it runs out, the call raises `TransientAPIError`."""
+
     def __post_init__(self) -> None:
-        """Enforce positive per-request timeout after initialization."""
-        if self.timeout <= 0:
-            raise ValueError(f"timeout must be > 0, got {self.timeout}")
+        """Enforce positive per-request timeout after initialization and validate response_format and decode_errors."""
+        try:
+            response_format = APIResponseType(self.response_format)
+        except ValueError:
+            raise ValueError(
+                f'response_format must be "json" or "xml", got {self.response_format!r}'
+            ) from None
+        object.__setattr__(self, "response_format", response_format)
+
+        if not (math.isfinite(self.timeout) and self.timeout > 0):
+            raise ValueError(f"timeout must be a finite number > 0, got {self.timeout}")
+
+        if self.total_timeout is not None and not (
+            math.isfinite(self.total_timeout) and self.total_timeout > 0
+        ):
+            raise ValueError(
+                f"total_timeout must be None or a finite number > 0, got {self.total_timeout}"
+            )
+        if self.decode_errors not in ("strict", "replace"):
+            raise ValueError(
+                f'decode_errors must be "strict" or "replace", got {self.decode_errors!r}'
+            )
 
 
 class BaseAPI:
@@ -151,6 +205,9 @@ class BaseAPI:
         )
         base = httpx.URL(self.base_url)
         self._origin: tuple[str, str, int | None] = (base.scheme, base.host, base.port)
+        self._private_headers: frozenset[str] = (
+            CREDENTIAL_HEADERS | private_header_names(self.config.headers or {})
+        )
         self._client: httpx.AsyncClient = client_factory(
             base_url=self.base_url,
             headers=self._default_headers(),
@@ -181,37 +238,46 @@ class BaseAPI:
         return headers
 
     async def _drop_credentials(self, request: httpx.Request) -> None:
-        """Strip credential headers from requests to a different origin than base_url."""
+        """Strip private headers (credentials, and every configured header not in
+        PUBLIC_HEADERS) from requests to a different origin than base_url."""
         url = request.url
         if (url.scheme, url.host, url.port) != self._origin:
-            for name in CREDENTIAL_HEADERS & set(request.headers.keys()):
+            private = [
+                name
+                for name in request.headers.keys()
+                if name.lower() in self._private_headers
+            ]
+            for name in private:
                 del request.headers[name]
 
     def _classify(self, resp: httpx.Response) -> _Action:
         """Classify the action to take based on the HTTP status code."""
         if resp.status_code in self.config.retry_policy.retryable_status_codes:
             return _Action.RETRY
-        if resp.is_error:
+        if not resp.is_success:
             return _Action.FAIL
         return _Action.RETURN
 
-    def _retry_delay(self, resp: httpx.Response | None, attempt: int) -> float:
-        """Opt in for the Retry-After header if present, otherwise use the backoff delay.
+    def _retry_delay(self, resp: httpx.Response | None, attempt: int) -> float | None:
+        """Use the Retry-After header if present and usable, otherwise the backoff delay.
 
         Args:
             resp: The HTTP response that triggered the retry.
             attempt: The current retry attempt number (1-based).
 
         Returns:
-            The delay in seconds before the next retry attempt.
+            The delay in seconds before the next retry attempt, or None when the
+                server asks for a longer wait than `RetryPolicy.max_backoff`.
         """
         retry_after: str | None = (
             resp.headers.get("retry-after") if resp is not None else None
         )
         if retry_after is not None:
-            seconds = _parse_retry_after(retry_after)
+            seconds = parse_retry_after(retry_after)
             if seconds is not None:
-                return min(seconds, self.config.retry_policy.max_backoff)
+                if seconds > self.config.retry_policy.max_backoff:
+                    return None
+                return seconds
             logger.warning(
                 "Invalid Retry-After header value: {value}. Falling back to backoff delay.",
                 value=retry_after,
@@ -244,9 +310,33 @@ class BaseAPI:
         Raises:
             PermanentAPIError: When a non-retryable HTTP status code is returned.
             TransientAPIError: When all retry attempts are exhausted, a transport error
-                occurs, or a non-idempotent request fails after it may already have
-                been processed (it is not resent).
+                occurs, a non-idempotent request fails after it may already have
+                been processed (it is not resent), or the call takes longer than
+                `ClientConfig.total_timeout`.
         """
+        try:
+            async with asyncio.timeout(self.config.total_timeout):
+                return await self._send_with_retries(
+                    method, url, params, json, idempotent
+                )
+        except TimeoutError as exc:
+            logger.error(
+                "{method} {url} took longer than total_timeout ({limit} s).",
+                method=method.upper(),
+                url=url,
+                limit=self.config.total_timeout,
+            )
+            raise TransientAPIError(url=url) from exc
+
+    async def _send_with_retries(
+        self,
+        method: str,
+        url: str,
+        params: QueryParams | None,
+        json: JSONValue | None,
+        idempotent: bool | None,
+    ) -> httpx.Response:
+        """Run the attempts for `_request` (see there for arguments and errors)."""
         last_exception: Exception | None = None
         last_resp: httpx.Response | None = None
         max_attempts = self.config.retry_policy.max_attempts
@@ -261,6 +351,12 @@ class BaseAPI:
                         params=params,
                         json=json,
                     )
+            except httpx.InvalidURL as exc:
+                logger.error("Invalid URL {url!r}: {exc}", url=url, exc=exc)
+                raise PermanentAPIError(url=url) from exc
+            except _CANNOT_SUCCEED_ERRORS as exc:
+                logger.error("Request to {url} can't succeed: {exc}", url=url, exc=exc)
+                raise PermanentAPIError(url=url) from exc
             except httpx.RequestError as exc:
                 last_exception = exc
                 last_resp = None
@@ -289,7 +385,7 @@ class BaseAPI:
                             url=url, status_code=resp.status_code, response=resp
                         )
                     case _Action.RETRY:
-                        if not idempotent and resp.status_code != 429:
+                        if not idempotent and resp.status_code not in (408, 429):
                             logger.error(
                                 "Not resending {method} {url} after HTTP {code}: it may already have been processed.",
                                 method=method.upper(),
@@ -310,6 +406,19 @@ class BaseAPI:
                         )
             if attempt < max_attempts:
                 delay = self._retry_delay(last_resp, attempt)
+                if delay is None:
+                    assert last_resp is not None
+                    logger.error(
+                        "Giving up on {url}: HTTP {code} asked to wait {after!r} "
+                        "(Retry-After), longer than max_backoff ({cap} s).",
+                        url=url,
+                        code=last_resp.status_code,
+                        after=last_resp.headers.get("retry-after"),
+                        cap=self.config.retry_policy.max_backoff,
+                    )
+                    raise TransientAPIError(
+                        url=url, status_code=last_resp.status_code, response=last_resp
+                    )
                 logger.info("Waiting {delay:.2f} seconds before retrying.", delay=delay)
                 await self._sleep(delay)
         tail_msg = f"Last exception: {last_exception}" if last_exception else ""
@@ -346,59 +455,89 @@ class BaseAPI:
             idempotent=idempotent,
         )
 
+    async def _get_parsed(
+        self, kind: Literal["json", "xml"], url: str, params: QueryParams | None
+    ) -> Any:
+        """GET and parse a response body as JSON or XML.
+        Args:
+            kind: "json" or "xml", the expected response format.
+            url: Full request URL.
+            params: Query-string parameters.
+        Returns:
+            The parsed response body. None means the body was JSON `null`, or the
+                server answered 204 No Content.
+        Raises:
+            ResponseParseError: If the body isn't valid JSON or XML, is an HTML page,
+                or (with `decode_errors="strict"`) contains invalid UTF-8.
+            PermanentAPIError: When a non-retryable HTTP status code is returned.
+            TransientAPIError: When the request still fails after all retries.
+        """
+        decode_errors = self.config.decode_errors
+        with parsing.expecting(kind, decode_errors):
+            resp = await self._get(url, params=params)
+        if resp.status_code == 204:
+            return None
+        try:
+            parsed, repaired = parsing.read_body(
+                kind,
+                resp.headers.get("content-type", ""),
+                resp.content,
+                decode_errors,
+            )
+        except parsing.UnusableBodyError as exc:
+            logger.error(
+                "Unusable {kind} from {url}: {reason}",
+                kind=kind.upper(),
+                url=url,
+                reason=exc,
+            )
+            raise ResponseParseError(
+                url=url, status_code=resp.status_code, response=resp
+            ) from (exc.__cause__ or exc)
+        if repaired:
+            logger.warning(
+                "Invalid UTF-8 bytes in {kind} from {url} were replaced with U+FFFD.",
+                kind=kind.upper(),
+                url=url,
+            )
+        return parsed
+
     async def _get_json(
         self, url: str, params: QueryParams | None = None
     ) -> JSONValue | None:
-        """GET and parse JSON, returning None on failure."""
-        resp = await self._get(url, params=params)
-        try:
-            return cast(JSONValue, resp.json())
-        except UnicodeDecodeError:
-            try:
-                data = cast(
-                    JSONValue,
-                    jsonlib.loads(resp.content.decode("utf-8", errors="replace")),
-                )
-            except ValueError:
-                pass
-            else:
-                logger.warning(
-                    "Invalid UTF-8 bytes in JSON from {url} were replaced with U+FFFD.",
-                    url=url,
-                )
-                return data
-        except ValueError:
-            pass
-        logger.error("Failed to parse JSON from {url}", url=url)
-        return None
+        """GET and parse JSON.
+
+        Returns:
+            The parsed JSON value. None means the body was JSON `null`, or the
+                server answered 204 No Content.
+
+        Raises:
+            ResponseParseError: If the body isn't valid JSON, is an HTML page, or
+                (with `decode_errors="strict"`) contains invalid UTF-8.
+            PermanentAPIError: When a non-retryable HTTP status code is returned.
+            TransientAPIError: When the request still fails after all retries.
+        """
+        return cast(JSONValue | None, await self._get_parsed("json", url, params))
 
     async def _get_xml(
         self, url: str, params: QueryParams | None = None
     ) -> ET.Element | None:
-        """GET and parse XML, returning the root element or None on failure.
+        """GET and parse XML.
         Args:
             url: Full request URL.
             params: Query-string parameters.
         Returns:
-            The root element of the parsed XML tree, or None if parsing failed.
+            The root element of the parsed XML tree, or None if the server
+                answered 204 No Content.
+
+        Raises:
+            ResponseParseError: If the body isn't well-formed XML, is an HTML page,
+                declares an encoding Python can't read, or (with
+                `decode_errors="strict"`) contains invalid UTF-8.
+            PermanentAPIError: When a non-retryable HTTP status code is returned.
+            TransientAPIError: When the request still fails after all retries.
         """
-        resp = await self._get(url, params=params)
-        try:
-            return ET.fromstring(resp.content)
-        except ET.ParseError:
-            pass
-        try:
-            root = ET.fromstring(resp.content.decode("utf-8", errors="replace"))
-        except ET.ParseError:
-            pass
-        else:
-            logger.warning(
-                "Invalid UTF-8 bytes in XML from {url} were replaced with U+FFFD.",
-                url=url,
-            )
-            return root
-        logger.error("Failed to parse XML from {url}", url=url)
-        return None
+        return cast(ET.Element | None, await self._get_parsed("xml", url, params))
 
     async def aclose(self) -> None:
         """Close the underlying http client."""
