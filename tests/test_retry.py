@@ -12,16 +12,25 @@ import pytest
 from reqadence.api.retry import RetryPolicy, parse_retry_after
 
 
-def test_invalid_config_raises():
-    """Validate that the RetryPolicy constructor rejects invalid parameters."""
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"max_attempts": 0}, id="attempts-zero"),
+        pytest.param({"initial_backoff": -1.0}, id="negative-initial"),
+        pytest.param(
+            {"initial_backoff": 1.0, "max_backoff": 0.5}, id="cap-below-initial"
+        ),
+        pytest.param({"backoff_factor": 0.5}, id="factor-below-one"),
+    ]
+    + [
+        pytest.param({field: value}, id=f"{field}-{value}")
+        for field in ("initial_backoff", "max_backoff", "backoff_factor")
+        for value in (float("nan"), float("inf"))
+    ],
+)
+def test_invalid_config_raises(kwargs):
     with pytest.raises(ValueError):
-        RetryPolicy(max_attempts=0)
-    with pytest.raises(ValueError):
-        RetryPolicy(initial_backoff=-1.0)
-    with pytest.raises(ValueError):
-        RetryPolicy(initial_backoff=1.0, max_backoff=0.5)
-    with pytest.raises(ValueError):
-        RetryPolicy(backoff_factor=0.5)
+        RetryPolicy(**kwargs)
 
 
 def test_valid_boundary_values():
@@ -58,14 +67,6 @@ def test_backoff_delay_seed():
     assert [a.backoff_delay(i) for i in range(1, 6)] == [
         b.backoff_delay(i) for i in range(1, 6)
     ]
-
-
-@pytest.mark.parametrize("field", ["initial_backoff", "max_backoff", "backoff_factor"])
-@pytest.mark.parametrize("value", [float("nan"), float("inf")])
-def test_non_finite_values_rejected(field, value):
-    """Test that NaN or infinite backoff values are rejected."""
-    with pytest.raises(ValueError):
-        RetryPolicy(**{field: value})
 
 
 def test_backoff_ceiling_overflow_behavior():

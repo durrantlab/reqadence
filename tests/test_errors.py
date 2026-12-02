@@ -15,20 +15,16 @@ from reqadence.api.errors import (
 )
 
 
-def test_message_includes_status_when_present():
-    """If a status code is provided, it is included in the error message."""
-    err = APIError("https://x/y", status_code=404)
+@pytest.mark.parametrize("status", [None, 404], ids=["no-status", "with-status"])
+def test_error_message(status):
+    err = APIError("https://x/y", status_code=status)
     assert err.url == "https://x/y"
-    assert err.status_code == 404
-    assert "404" in str(err)
-    assert "https://x/y" in str(err)
-
-
-def test_message_wo_status():
-    """If no status code is provided, the message is just the URL."""
-    err = APIError("https://x/y")
-    assert err.status_code is None
-    assert str(err) == "https://x/y"
+    assert err.status_code == status
+    if status is None:
+        assert str(err) == "https://x/y"
+    else:
+        assert "404" in str(err)
+        assert "https://x/y" in str(err)
 
 
 @pytest.mark.parametrize("cls", [PermanentAPIError, TransientAPIError])

@@ -36,5 +36,7 @@ def log_lines():
     """Every log line reqadence writes during the test, at any level."""
     lines: list[str] = []
     sink = logger.add(lambda message: lines.append(str(message)), level=0)
-    yield lines
-    logger.remove(sink)
+    try:
+        yield lines
+    finally:
+        logger.remove(sink)
