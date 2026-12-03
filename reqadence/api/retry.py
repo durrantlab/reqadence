@@ -7,12 +7,22 @@
 
 import email.utils
 import math
+import operator
 import random
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 
-@dataclass(slots=True)
+def _validate_finite_number(name: str, value: object) -> None:
+    """Validate that a value is a finite number, excluding booleans."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"{name} must be a number, got {value!r}")
+
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value}")
+
+
+@dataclass(slots=True, frozen=True)
 class RetryPolicy:
     """Configuration for retrying API requests on transient errors."""
 
@@ -34,7 +44,8 @@ class RetryPolicy:
     """Multiplier factor applied to the backoff with each consecutive attempt. Must be >= 1.0."""
 
     retryable_status_codes: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
-    """HTTP status codes that should trigger a retry instead of returning immediate failure."""
+    """HTTP status codes that should trigger a retry instead of returning immediate
+    failure."""
 
     random_gen: random.Random = field(
         default_factory=random.Random, repr=False, compare=False
@@ -46,14 +57,23 @@ class RetryPolicy:
         """Validate the retry policy fields after initialization.
 
         Raises:
-            ValueError: If any field has an invalid value.
+            ValueError: If any field has an invalid value or type.
         """
-        if self.max_attempts < 1:
-            raise ValueError(f"max_attempts must be >= 1, got {self.max_attempts}")
-        for name in ("initial_backoff", "max_backoff", "backoff_factor"):
-            value: float = getattr(self, name)
-            if not math.isfinite(value):
-                raise ValueError(f"{name} must be a finite number, got {value}")
+        attempts: object = self.max_attempts
+        try:
+            if isinstance(attempts, bool):
+                raise TypeError
+            count = operator.index(attempts)  # type: ignore[arg-type]  # accepts numpy ints
+        except TypeError:
+            raise ValueError(
+                f"max_attempts must be an int >= 1, got {attempts!r}"
+            ) from None
+        if count < 1:
+            raise ValueError(f"max_attempts must be an int >= 1, got {count}")
+        object.__setattr__(self, "max_attempts", count)
+        _validate_finite_number("initial_backoff", self.initial_backoff)
+        _validate_finite_number("max_backoff", self.max_backoff)
+        _validate_finite_number("backoff_factor", self.backoff_factor)
         if self.initial_backoff < 0.0:
             raise ValueError(
                 f"initial_backoff must be >= 0.0, got {self.initial_backoff}"
@@ -66,6 +86,9 @@ class RetryPolicy:
             raise ValueError(
                 f"backoff_factor must be >= 1.0, got {self.backoff_factor}"
             )
+        object.__setattr__(
+            self, "retryable_status_codes", frozenset(self.retryable_status_codes)
+        )
 
     def _backoff_ceiling(self, attempt: int) -> float:
         """Calculate the deterministic backoff ceiling for a given retry attempt.
