@@ -32,8 +32,15 @@ class PermanentAPIError(APIError):
 
 
 class TransientAPIError(APIError):
-    """Retries have been exhausted, the API transport failed, or a non-idempotent
-    request (POST) failed after it may already have been processed and was not resent."""
+    """A temporary failure that may succeed if retried later. This includes:
+    Retries have been exhausted, the API transport failed, or the call timed out
+    before a response was received."""
+
+
+class UnknownOutcomeError(APIError):
+    """A request may have been processed by the server, but the outcome is unknown.
+    Need to verify the outcome before retrying.
+    """
 
 
 class ResponseParseError(PermanentAPIError):
