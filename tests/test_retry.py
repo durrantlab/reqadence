@@ -5,6 +5,7 @@
 """Tests for retry behavior."""
 
 import random
+from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
 
 import pytest
@@ -21,6 +22,12 @@ from reqadence.api.retry import RetryPolicy, parse_retry_after
             {"initial_backoff": 1.0, "max_backoff": 0.5}, id="cap-below-initial"
         ),
         pytest.param({"backoff_factor": 0.5}, id="factor-below-one"),
+        pytest.param({"initial_backoff": "1"}, id="initial-backoff-string"),
+        pytest.param({"max_backoff": True}, id="max-backoff-bool"),
+    ]
+    + [
+        pytest.param({"max_attempts": value}, id=f"attempts-{value!r}")
+        for value in (2.5, float("nan"), float("inf"), True, "3", None)
     ]
     + [
         pytest.param({field: value}, id=f"{field}-{value}")
@@ -31,6 +38,15 @@ from reqadence.api.retry import RetryPolicy, parse_retry_after
 def test_invalid_config_raises(kwargs):
     with pytest.raises(ValueError):
         RetryPolicy(**kwargs)
+
+
+def test_policy_is_frozen_and_normalized():
+    """A validated policy can't be changed, and accepted inputs are normalized."""
+    p = RetryPolicy(retryable_status_codes={429, 503})
+    assert p.retryable_status_codes == frozenset({429, 503})
+    assert isinstance(p.retryable_status_codes, frozenset)
+    with pytest.raises(FrozenInstanceError):
+        p.max_attempts = 0  # type: ignore[misc]
 
 
 def test_valid_boundary_values():
