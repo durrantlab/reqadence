@@ -11,7 +11,14 @@ import xml.etree.ElementTree as ET
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal, cast
+
+type JSONValue = (
+    str | int | float | bool | None | dict[str, JSONValue] | list[JSONValue]
+)
+"""Any value representable in JSON."""
+
+type ParsedBody = JSONValue | ET.Element
 
 type BodyKind = Literal["json", "xml"]
 type DecodeErrors = Literal["strict", "replace"]
@@ -50,13 +57,12 @@ def _is_html_element(root: ET.Element) -> bool:
     Returns:
         True if the root element is <html>, plain or in the XHTML namespace.
     """
-    tag = root.tag if isinstance(root.tag, str) else ""
-    return tag.rpartition("}")[2].lower() == "html"
+    return root.tag.rpartition("}")[2].lower() == "html"
 
 
 def parse_body(
     kind: BodyKind, body: bytes, decode_errors: DecodeErrors
-) -> tuple[Any, bool]:
+) -> tuple[ParsedBody, bool]:
     """Parse a body as JSON or XML, optionally repairing invalid UTF-8.
     Args:
         kind: The expected body kind, either "json" or "xml".
@@ -71,7 +77,12 @@ def parse_body(
         UnusableBodyError: If the body isn't valid JSON or XML, or contains invalid
             UTF-8 with decode_errors="strict".
     """
-    parse = json.loads if kind == "json" else ET.fromstring
+
+    def parse(data: bytes | str) -> ParsedBody:
+        if kind == "json":
+            return cast(JSONValue, json.loads(data))
+        return ET.fromstring(data)
+
     try:
         return parse(body), False
     except _PARSE_ERRORS as exc:
@@ -88,7 +99,7 @@ def parse_body(
 
 def read_body(
     kind: BodyKind, content_type: str, body: bytes, decode_errors: DecodeErrors
-) -> tuple[Any, bool]:
+) -> tuple[ParsedBody, bool]:
     """Parse a body as JSON or XML, ensuring it is not an HTML page.
     Args:
         kind: The expected body kind, either "json" or "xml".
@@ -104,7 +115,7 @@ def read_body(
     if is_html(content_type):
         raise UnusableBodyError("an HTML page, not data")
     parsed, repaired = parse_body(kind, body, decode_errors)
-    if kind == "xml" and _is_html_element(parsed):
+    if kind == "xml" and _is_html_element(cast(ET.Element, parsed)):
         raise UnusableBodyError("an HTML page, not XML data")
     return parsed, repaired
 
