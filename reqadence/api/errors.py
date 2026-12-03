@@ -9,6 +9,7 @@ import httpx
 
 
 class APIError(Exception):
+    """Base class for API failures, distinguishing retryable errors from permanent ones."""
     def __init__(
         self,
         url: str,
