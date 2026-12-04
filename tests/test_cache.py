@@ -70,7 +70,6 @@ async def test_repeat_get_without_cache_headers(
     assert a == {"call": 1} and b == {"call": expected_calls}
 
 
-
 async def test_rfc_policy_revalidates_behavior(mock_origin, cached_api):
     """Test that RFCCachePolicy revalidates a stale entry with its ETag and, on a 304,
     serves the stored body, which the client then parses."""
