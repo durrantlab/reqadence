@@ -7,7 +7,7 @@
 import asyncio
 import gzip
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable
 
 import httpx
 import pytest
@@ -16,7 +16,8 @@ from hishel import AsyncSqliteStorage, FilterPolicy, SpecificationPolicy
 from hishel.httpx import AsyncCacheTransport
 
 import reqadence.api.parsing as parsing_module
-from reqadence.api.base import APIResponseType, BaseAPI, ClientConfig, gather_settled
+from reqadence.api import _call_context
+from reqadence.api.base import APIResponseType, ClientConfig, gather_settled
 from reqadence.api.cache import AlwaysCachePolicy, CachePolicy, RFCCachePolicy
 from reqadence.api.errors import (
     PermanentAPIError,
@@ -24,70 +25,8 @@ from reqadence.api.errors import (
     TransientAPIError,
 )
 
+BASE_URL = "https://example.test"
 SECRET = "sk-test-0123456789"
-
-
-def _cache_factory(tmp_path, handler, policy=AlwaysCachePolicy, **options):
-    """Build a cached client factory using the test's isolated SQLite database."""
-    return policy(database_path=str(tmp_path / "c.db"), **options).build_client_factory(
-        next_transport=httpx.MockTransport(handler)
-    )
-
-
-def _counting_origin(
-    counter: dict[str, int], headers: dict[str, str] | None = None
-) -> Callable[[httpx.Request], httpx.Response]:
-    """Mock origin that returns a fresh response each time,
-    counting how many times it was called. `headers` are added to every response."""
-
-    def handler(_request: httpx.Request) -> httpx.Response:
-        counter["n"] += 1
-        return httpx.Response(200, json={"call": counter["n"]}, headers=headers)
-
-    return handler
-
-
-def _sequence_origin(
-    counter: dict[str, int],
-    responses: Sequence[httpx.Response],
-    *,
-    requests: list[httpx.Request] | None = None,
-) -> Callable[[httpx.Request], httpx.Response]:
-    """Return each response once and optionally record requests; reject extra calls."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if requests is not None:
-            requests.append(request)
-        index = counter["n"]
-        counter["n"] += 1
-        assert index < len(responses), (
-            f"Unexpected origin request #{index + 1}: {request.method} {request.url}"
-        )
-        return responses[index]
-
-    return handler
-
-
-def _routing_origin(
-    requests: list[httpx.Request],
-    responses: Mapping[str, httpx.Response],
-    key: Callable[[httpx.Request], str],
-) -> Callable[[httpx.Request], httpx.Response]:
-    """Record requests and return a response selected by a request attribute."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        route = key(request)
-        assert route in responses, (
-            f"Unexpected origin route {route!r}: {request.method} {request.url}"
-        )
-        # Return a fresh response, even if the same route is requested again.
-        response = responses[route]
-        return httpx.Response(
-            response.status_code, content=response.content, headers=response.headers
-        )
-
-    return handler
 
 
 def test_classes_built():
@@ -98,14 +37,13 @@ def test_classes_built():
     assert isinstance(AlwaysCachePolicy()._build_hishel_policy(), FilterPolicy)
 
 
-async def test_build_client_factory(tmp_path):
+async def test_build_client_factory(mock_origin, cache_factory):
     """Test that the client factory builds an AsyncClient with caching enabled."""
-    factory = _cache_factory(
-        tmp_path,
-        _sequence_origin({"n": 0}, [httpx.Response(200)]),
+    factory = cache_factory(
+        mock_origin.sequence(httpx.Response(200)),
         RFCCachePolicy,
     )
-    client = factory(base_url="https://example.test")
+    client = factory(base_url=BASE_URL)
     try:
         assert isinstance(client, httpx.AsyncClient)
         assert isinstance(client._transport._inner, AsyncCacheTransport)
@@ -113,77 +51,64 @@ async def test_build_client_factory(tmp_path):
         await client.aclose()
 
 
-async def test_always_policy_caches_repeat_get(tmp_path):
-    """Test that AlwaysCachePolicy caches a second identical GET."""
-    counter = {"n": 0}
-    factory = _cache_factory(tmp_path, _counting_origin(counter))
-    async with BaseAPI("https://example.test", client_factory=factory) as api:
+@pytest.mark.parametrize(
+    "policy, expected_calls",
+    [(AlwaysCachePolicy, 1), (RFCCachePolicy, 2)],
+    ids=["always-cache", "rfc-without-cache-headers"],
+)
+async def test_repeat_get_without_cache_headers(
+    policy,
+    expected_calls,
+    mock_origin,
+    cached_api,
+):
+    origin = mock_origin.counting()
+    async with cached_api(origin, policy) as api:
         a = await api._get_json("entry/6OAV")
         b = await api._get_json("entry/6OAV")
-    assert counter["n"] == 1
-    assert a == b == {"call": 1}
+    assert origin.calls == expected_calls
+    assert a == {"call": 1} and b == {"call": expected_calls}
 
 
-async def test_rfc_policy_does_not_cache_without_headers(tmp_path):
-    """Test that RFC 9111 caching does not cache a second identical GET if the response has no cache headers."""
-    counter = {"n": 0}
-    factory = _cache_factory(tmp_path, _counting_origin(counter), RFCCachePolicy)
-    async with BaseAPI("https://example.test", client_factory=factory) as api:
-        await api._get_json("entry/6OAV")
-        await api._get_json("entry/6OAV")
-    assert counter["n"] == 2
 
-
-async def test_rfc_policy_revalidates_stale_entry(tmp_path):
+async def test_rfc_policy_revalidates_behavior(mock_origin, cached_api):
     """Test that RFCCachePolicy revalidates a stale entry with its ETag and, on a 304,
     serves the stored body, which the client then parses."""
-    requests: list[httpx.Request] = []
-    counter = {"n": 0}
     headers = {"cache-control": "max-age=0", "etag": '"v1"'}
     responses = [
         httpx.Response(200, json={"id": "6OAV"}, headers=headers),
         httpx.Response(304, headers=headers),
     ]
-    factory = _cache_factory(
-        tmp_path,
-        _sequence_origin(counter, responses, requests=requests),
-        RFCCachePolicy,
-    )
-    async with BaseAPI("https://example.test", client_factory=factory) as api:
+    origin = mock_origin.sequence(*responses)
+    async with cached_api(origin, RFCCachePolicy) as api:
         assert await api._get_json("entry/6OAV") == {"id": "6OAV"}
         assert await api._get_json("entry/6OAV") == {"id": "6OAV"}  # the stored body
-    assert counter["n"] == 2
-    assert requests[1].headers.get("if-none-match") == '"v1"'
+    assert origin.calls == 2
+    assert origin.requests[1].headers.get("if-none-match") == '"v1"'
 
 
-async def test_always_policy_respects_ttl(tmp_path):
+async def test_always_policy_respects_ttl(mock_origin, cached_api):
     """Test that AlwaysCachePolicy respects the TTL and expires cached responses after the specified time."""
-    counter = {"n": 0}
-    factory = _cache_factory(tmp_path, _counting_origin(counter), default_ttl=1)
-    async with BaseAPI("https://example.test", client_factory=factory) as api:
+    origin = mock_origin.counting()
+    async with cached_api(origin, cache_options={"default_ttl": 1}) as api:
         await api._get_json("entry/6OAV")
-        assert counter["n"] == 1
+        assert origin.calls == 1
         await asyncio.sleep(1.5)
         await api._get_json("entry/6OAV")
-    assert counter["n"] == 2
+    assert origin.calls == 2
 
 
 @pytest.mark.parametrize("cls", [RFCCachePolicy, AlwaysCachePolicy])
-async def test_method_caching(cls, tmp_path):
+async def test_method_caching(cls, mock_origin, cached_api):
     """Test that GETs are cached but POSTs are not, for both cache policies."""
-    counter = {"n": 0}
-    factory = _cache_factory(
-        tmp_path,
-        _counting_origin(counter, {"cache-control": "max-age=60"}),
-        cls,
-    )
-    async with BaseAPI("https://example.test", client_factory=factory) as api:
+    origin = mock_origin.counting({"cache-control": "max-age=60"})
+    async with cached_api(origin, cls) as api:
         await api._get_json("entry/6OAV")
         await api._get_json("entry/6OAV")
-        assert counter["n"] == 1
+        assert origin.calls == 1
         await api._post("search", json={"q": "a"})
         await api._post("search", json={"q": "b"})
-    assert counter["n"] == 3
+    assert origin.calls == 3
 
 
 @pytest.mark.parametrize(
@@ -194,21 +119,23 @@ async def test_method_caching(cls, tmp_path):
     ],
     ids=["api-key", "custom-tenant"],
 )
-async def test_private_headers_partition_cache_without_persisting_secrets(
-    tmp_path, header, credentials, owners
+async def test_private_headers_partition_cache_protection(
+    header,
+    credentials,
+    owners,
+    mock_origin,
+    make_api,
+    cache_factory,
+    assert_secrets_not_cached,
 ):
-    requests = []
     responses = {
         credential: httpx.Response(200, json={"owner": owner})
         for credential, owner in zip(credentials, owners, strict=True)
     }
-    factory = _cache_factory(
-        tmp_path,
-        _routing_origin(requests, responses, lambda r: r.headers[header]),
-    )
+    origin = mock_origin.routes(responses, key=lambda r: r.headers[header])
+    factory = cache_factory(origin)
     first, second = [
-        BaseAPI(
-            "https://example.test",
+        make_api(
             config=ClientConfig(headers={header: value}),
             client_factory=factory,
         )
@@ -218,18 +145,13 @@ async def test_private_headers_partition_cache_without_persisting_secrets(
         for _ in range(2):
             assert await first._get_json("me") == {"owner": owners[0]}
             assert await second._get_json("me") == {"owner": owners[1]}
-    assert [r.headers.get(header) for r in requests] == list(credentials)
-    files = [p for p in tmp_path.rglob("*") if p.is_file()]
-    assert files
-    for path in files:
-        contents = path.read_bytes()
-        assert all(value.encode() not in contents for value in credentials)
+    assert [r.headers.get(header) for r in origin.requests] == list(credentials)
+    assert_secrets_not_cached(credentials)
 
 
 @pytest.mark.parametrize("header", ["X-Api-Key", "X-Tenant"])
-async def test_redirect_does_not_forward_credentials(tmp_path, header):
+async def test_redirect_credentials_protection(header, mock_origin, cached_api):
     """A redirect to another origin must not forward configured private headers."""
-    requests: list[httpx.Request] = []
     responses = {
         "example.test": httpx.Response(
             302, headers={"location": "https://other.test/end"}
@@ -237,42 +159,41 @@ async def test_redirect_does_not_forward_credentials(tmp_path, header):
         "other.test": httpx.Response(200, json={}),
     }
 
-    factory = _cache_factory(
-        tmp_path,
-        _routing_origin(requests, responses, lambda r: r.url.host),
-    )
+    origin = mock_origin.routes(responses, key=lambda r: r.url.host)
     config = ClientConfig(headers={header: SECRET})
-    async with BaseAPI(
-        "https://example.test", config=config, client_factory=factory
-    ) as api:
+    async with cached_api(origin, config=config) as api:
         await api._get_json("start")
-    assert [r.url.host for r in requests] == ["example.test", "other.test"]
-    assert requests[0].headers.get(header) == SECRET
-    assert header not in requests[-1].headers
+    assert [r.url.host for r in origin.requests] == ["example.test", "other.test"]
+    assert origin.requests[0].headers.get(header) == SECRET
+    assert header not in origin.requests[-1].headers
 
 
 @pytest.mark.parametrize(
     "same_factory", [True, False], ids=["one-factory", "two-factories"]
 )
-async def test_multiple_clients_share_cache(tmp_path, sleep_recorder, same_factory):
+async def test_multiple_clients_share_cache(
+    sleep_recorder,
+    same_factory,
+    mock_origin,
+    make_api,
+    cache_factory,
+):
     """Test that clients on one cache file share it without lock errors (nothing is
     retried), whether they come from one factory or two, and that closing one client
     leaves the other's cache working."""
-    counter = {"n": 0}
+    origin = mock_origin.counting()
 
     def make_factory() -> Callable[..., httpx.AsyncClient]:
-        return _cache_factory(tmp_path, _counting_origin(counter))
+        return cache_factory(origin)
 
     first_factory = make_factory()
     second_factory = first_factory if same_factory else make_factory()
-    first = BaseAPI(
-        "https://example.test",
+    first = make_api(
         client_factory=first_factory,
         rate_limiter=AsyncLimiter(10_000, 1),
         sleep=sleep_recorder,
     )
-    second = BaseAPI(
-        "https://example.test",
+    second = make_api(
         client_factory=second_factory,
         rate_limiter=AsyncLimiter(10_000, 1),
         sleep=sleep_recorder,
@@ -285,13 +206,18 @@ async def test_multiple_clients_share_cache(tmp_path, sleep_recorder, same_facto
         await asyncio.gather(
             *(first._get_json(f"b/{i}") for i in range(25))
         )  # written by `second`
-        assert counter["n"] == 50
+        assert origin.calls == 50
         await first.aclose()  # closing one client must not break the other's cache
         assert await second._get_json("c/1") == {"call": 51}
     assert sleep_recorder.calls == []  # no lock errors, so nothing was retried
 
 
-async def test_storage_error_keeps_the_batch(tmp_path, monkeypatch, sleep_recorder):
+async def test_storage_error_keeps_the_batch(
+    monkeypatch,
+    sleep_recorder,
+    mock_origin,
+    cached_api,
+):
     """Test that a cache storage error becomes a TransientAPIError, so gather_settled
     keeps every call's result instead of losing the batch."""
 
@@ -299,18 +225,20 @@ async def test_storage_error_keeps_the_batch(tmp_path, monkeypatch, sleep_record
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(AsyncSqliteStorage, "get_entries", locked)
-    counter = {"n": 0}
-    factory = _cache_factory(tmp_path, _counting_origin(counter))
-    async with BaseAPI(
-        "https://example.test", client_factory=factory, sleep=sleep_recorder
-    ) as api:
+    origin = mock_origin.counting()
+    async with cached_api(origin, sleep=sleep_recorder) as api:
         results = await gather_settled(api._get_json("a"), api._get_json("b"))
     assert len(results) == 2
     assert all(isinstance(r, TransientAPIError) for r in results)
-    assert counter["n"] == 0  # the lookup failed each time, before the network
+    assert origin.calls == 0  # the lookup failed each time, before the network
 
 
-async def test_storage_error_is_retried(tmp_path, monkeypatch, sleep_recorder):
+async def test_storage_error_is_retried(
+    monkeypatch,
+    sleep_recorder,
+    mock_origin,
+    cached_api,
+):
     """Test that a storage error that clears up (another process held the lock) is
     retried, and the call then succeeds."""
     real_get_entries = AsyncSqliteStorage.get_entries
@@ -323,90 +251,70 @@ async def test_storage_error_is_retried(tmp_path, monkeypatch, sleep_recorder):
         return await real_get_entries(self, *args, **kwargs)
 
     monkeypatch.setattr(AsyncSqliteStorage, "get_entries", locked_once)
-    counter = {"n": 0}
-    factory = _cache_factory(tmp_path, _counting_origin(counter))
-    async with BaseAPI(
-        "https://example.test", client_factory=factory, sleep=sleep_recorder
-    ) as api:
+    origin = mock_origin.counting()
+    async with cached_api(origin, sleep=sleep_recorder) as api:
         assert await api._get_json("entry/6OAV") == {"call": 1}
     assert len(sleep_recorder.calls) == 1  # one retry
-    assert counter["n"] == 1
+    assert origin.calls == 1
 
 
-async def test_timeout_survives_the_cache(tmp_path):
+async def test_timeout_survives_the_cache(mock_origin, cached_api):
     """The configured timeout reaches the upstream transport on a cache miss."""
-    requests: list[httpx.Request] = []
-    counter = {"n": 0}
     responses = [httpx.Response(200, json={})]
 
-    factory = _cache_factory(
-        tmp_path,
-        _sequence_origin(counter, responses, requests=requests),
-    )
+    origin = mock_origin.sequence(*responses)
     config = ClientConfig(timeout=12.0)
-    async with BaseAPI(
-        "https://example.test", config=config, client_factory=factory
-    ) as api:
+    async with cached_api(origin, config=config) as api:
         await api._get_json("entry/6OAV")
-    assert len(requests) == 1
-    timeout = requests[0].extensions.get("timeout")
+    assert len(origin.requests) == 1
+    timeout = origin.requests[0].extensions.get("timeout")
     assert timeout is not None and timeout["read"] == 12.0
 
 
-async def test_transient_error_not_cached(tmp_path, sleep_recorder):
+async def test_transient_error_not_cached(sleep_recorder, mock_origin, cached_api):
     """A 503 must be retried and only the recovered 200 must be cached."""
-    counter = {"n": 0}
     responses = [
         httpx.Response(503),
         httpx.Response(200, json={"ok": True}),
     ]
-    factory = _cache_factory(tmp_path, _sequence_origin(counter, responses))
-    async with BaseAPI(
-        "https://example.test", client_factory=factory, sleep=sleep_recorder
-    ) as api:
+    origin = mock_origin.sequence(*responses)
+    async with cached_api(origin, sleep=sleep_recorder) as api:
         assert await api._get_json("flaky") == {"ok": True}
-        assert counter["n"] == 2
+        assert origin.calls == 2
         assert await api._get_json("flaky") == {"ok": True}
-        assert counter["n"] == 2
+        assert origin.calls == 2
 
 
 @pytest.mark.parametrize("cache_404", [False, True], ids=["default", "explicit-404"])
-async def test_permanent_error_caching_policy(tmp_path, cache_404):
+async def test_permanent_error_caching_policy(cache_404, mock_origin, cached_api):
     """A 404 always raises; only an explicitly cacheable 404 is reused."""
-    counter = {"n": 0}
     responses = [httpx.Response(404) for _ in range(1 if cache_404 else 2)]
     options = {"cacheable_status_codes": frozenset({200, 404})} if cache_404 else {}
-    factory = _cache_factory(tmp_path, _sequence_origin(counter, responses), **options)
-    async with BaseAPI("https://example.test", client_factory=factory) as api:
+    origin = mock_origin.sequence(*responses)
+    async with cached_api(origin, cache_options=options) as api:
         for attempt in (1, 2):
             with pytest.raises(PermanentAPIError) as exc:
                 await api._get_json("missing")
             assert exc.value.status_code == 404
-            assert counter["n"] == (1 if cache_404 else attempt)
+            assert origin.calls == (1 if cache_404 else attempt)
 
 
-async def test_concurrent_queries_caching(tmp_path):
+async def test_concurrent_queries_caching(mock_origin, cached_api):
     """Test that concurrent queries for different parameters are cached independently."""
-    counter = {"n": 0}
-    factory = _cache_factory(tmp_path, _counting_origin(counter))
-    async with BaseAPI(
-        "https://example.test",
-        client_factory=factory,
-        rate_limiter=AsyncLimiter(10_000, 1),
-    ) as api:
+    origin = mock_origin.counting()
+    async with cached_api(origin, rate_limiter=AsyncLimiter(10_000, 1)) as api:
         first = await asyncio.gather(
             *(api._get_json("search", params={"q": i}) for i in range(50))
         )
         again = await asyncio.gather(
             *(api._get_json("search", params={"q": i}) for i in range(50))
         )
-    assert counter["n"] == 50
+    assert origin.calls == 50
     assert again == first and len({r["call"] for r in first}) == 50
 
 
-async def test_mixed_format_endpoints(tmp_path):
+async def test_mixed_format_endpoints(mock_origin, cached_api):
     """Preserve support for JSON and XML at different URLs on one client."""
-    requests: list[httpx.Request] = []
     responses = {
         "/compound/cid/2244/JSON": httpx.Response(200, json={"CID": 2244}),
         "/compound/cid/2244/XML": httpx.Response(
@@ -416,22 +324,18 @@ async def test_mixed_format_endpoints(tmp_path):
         ),
     }
 
-    factory = _cache_factory(
-        tmp_path,
-        _routing_origin(requests, responses, lambda r: r.url.path),
-    )
-    async with BaseAPI("https://example.test", client_factory=factory) as api:
+    origin = mock_origin.routes(responses)
+    async with cached_api(origin) as api:
         for _ in range(2):  # the second round comes from the cache
             assert await api._get_json("compound/cid/2244/JSON") == {"CID": 2244}
             root = await api._get_xml("compound/cid/2244/XML")
             assert root is not None and root.text == "2244"
-    assert len(requests) == 2
+    assert len(origin.requests) == 2
 
 
 @pytest.mark.parametrize("cls", [AlwaysCachePolicy, RFCCachePolicy])
-async def test_caching_format_behavior(cls, tmp_path):
+async def test_caching_format_behavior(cls, mock_origin, make_api, cache_factory):
     """Different Accept headers must isolate cache entries for the same URL."""
-    requests: list[httpx.Request] = []
     json_accept = "application/json"
     xml_accept = "application/xml, text/xml"
     endpoint = "compound/cid/2244"
@@ -445,18 +349,13 @@ async def test_caching_format_behavior(cls, tmp_path):
         ),
     }
 
-    factory = _cache_factory(
-        tmp_path,
-        _routing_origin(requests, responses, lambda r: r.headers["accept"]),
-        cls,
-    )
-    json_api = BaseAPI(
-        "https://example.test",
+    origin = mock_origin.routes(responses, key=lambda r: r.headers["accept"])
+    factory = cache_factory(origin, cls)
+    json_api = make_api(
         config=ClientConfig(response_format=APIResponseType.JSON),
         client_factory=factory,
     )
-    xml_api = BaseAPI(
-        "https://example.test",
+    xml_api = make_api(
         config=ClientConfig(response_format=APIResponseType.XML),
         client_factory=factory,
     )
@@ -466,16 +365,18 @@ async def test_caching_format_behavior(cls, tmp_path):
             root = await xml_api._get_xml(endpoint)
             assert root is not None
             assert root.tag == "CID" and root.text == "2244"
-            assert [r.headers["accept"] for r in requests] == [json_accept, xml_accept]
-            assert all(r.url.path == f"/{endpoint}" for r in requests)
+            assert [r.headers["accept"] for r in origin.requests] == [
+                json_accept,
+                xml_accept,
+            ]
+            assert all(r.url.path == f"/{endpoint}" for r in origin.requests)
 
 
 @pytest.mark.parametrize("header", ["x-api-key", "X-Tenant"])
-async def test_credentials_need_base_url(tmp_path, header):
+async def test_credentials_need_base_url(header, mock_origin, cache_factory):
     """Test that a cached client that sends private headers raises an error if no base_url is provided."""
-    factory = _cache_factory(
-        tmp_path,
-        _sequence_origin({"n": 0}, [httpx.Response(200)]),
+    factory = cache_factory(
+        mock_origin.sequence(httpx.Response(200)),
     )
     with pytest.raises(ValueError, match="base_url"):
         factory(headers={header: SECRET})
@@ -583,10 +484,15 @@ async def test_credentials_need_base_url(tmp_path, header):
     ],
 )
 async def test_unusable_body_not_cached(
-    cls, tmp_path, parse, body, content_type, response_format
+    cls,
+    parse,
+    body,
+    content_type,
+    response_format,
+    mock_origin,
+    cached_api,
 ):
     """Reject unusable data, recover on the next request, then cache the valid body."""
-    counter = {"n": 0}
     headers = {"cache-control": "max-age=60"}
     bad_headers = dict(headers)
     if content_type is not None:
@@ -600,15 +506,13 @@ async def test_unusable_body_not_cached(
             headers={**headers, "content-type": "application/xml"},
         )
     responses = [httpx.Response(200, content=body, headers=bad_headers), valid]
-    factory = _cache_factory(tmp_path, _sequence_origin(counter, responses), cls)
+    origin = mock_origin.sequence(*responses)
     config = ClientConfig(response_format=APIResponseType(response_format))
-    async with BaseAPI(
-        "https://example.test", config=config, client_factory=factory
-    ) as api:
+    async with cached_api(origin, cls, config=config) as api:
         get = api._get_json if parse == "json" else api._get_xml
         with pytest.raises(ResponseParseError):
             await get("entry/6OAV")
-        assert counter["n"] == 1
+        assert origin.calls == 1
         for _ in range(2):
             result = await get("entry/6OAV")
             if parse == "json":
@@ -616,12 +520,11 @@ async def test_unusable_body_not_cached(
             else:
                 assert result is not None
                 assert result.tag == "record" and result.findtext("id") == "6OAV"
-            assert counter["n"] == 2
+            assert origin.calls == 2
 
 
-async def test_raw_get_of_an_html_page_is_cached(tmp_path):
+async def test_raw_get_of_an_html_page_is_cached(mock_origin, cached_api):
     """An HTML page fetched on purpose with _get isn't judged: it's cached as usual."""
-    counter = {"n": 0}
     responses = [
         httpx.Response(
             200,
@@ -629,34 +532,31 @@ async def test_raw_get_of_an_html_page_is_cached(tmp_path):
             headers={"content-type": "text/html"},
         )
     ]
-    factory = _cache_factory(tmp_path, _sequence_origin(counter, responses))
-    async with BaseAPI("https://example.test", client_factory=factory) as api:
+    origin = mock_origin.sequence(*responses)
+    async with cached_api(origin) as api:
         for _ in range(2):  # the second call comes from the cache
             resp = await api._get("docs")
             assert resp.text == "<html><body>Docs</body></html>"
             assert "x-reqadence-unusable" not in resp.headers
-    assert counter["n"] == 1
+    assert origin.calls == 1
 
 
-async def test_post_response_is_not_touched(tmp_path):
+async def test_post_response_is_not_touched(mock_origin, cached_api):
     """POST responses can't be cached, so they're passed on exactly as received."""
-    counter = {"n": 0}
     responses = [
         httpx.Response(
             200, content=b'{"id":', headers={"content-type": "application/json"}
         )
     ]
 
-    factory = _cache_factory(tmp_path, _sequence_origin(counter, responses))
-    async with BaseAPI("https://example.test", client_factory=factory) as api:
+    async with cached_api(mock_origin.sequence(*responses)) as api:
         resp = await api._post("search", json={"q": "a"})
     assert resp.content == b'{"id":' and "x-reqadence-unusable" not in resp.headers
 
 
-async def test_compressed_body_is_stored_decoded(tmp_path):
+async def test_compressed_body_is_stored_decoded(mock_origin, cached_api):
     """Test that a gzip body is checked, stored decoded without its encoding and digest
     headers, and replayed from the cache."""
-    counter = {"n": 0}
     responses = [
         httpx.Response(
             200,
@@ -669,8 +569,8 @@ async def test_compressed_body_is_stored_decoded(tmp_path):
             },
         )
     ]
-    factory = _cache_factory(tmp_path, _sequence_origin(counter, responses))
-    async with BaseAPI("https://example.test", client_factory=factory) as api:
+    origin = mock_origin.sequence(*responses)
+    async with cached_api(origin) as api:
         for _ in range(2):  # a miss, then a hit replayed from the cache
             with parsing_module.expecting("json", "strict"):  # as _get_json does
                 resp = await api._get("entry/6OAV")
@@ -678,10 +578,10 @@ async def test_compressed_body_is_stored_decoded(tmp_path):
             for name in ("content-encoding", "content-md5", "content-digest"):
                 assert name not in resp.headers
         assert await api._get_json("entry/6OAV") == {"id": "6OAV"}
-    assert counter["n"] == 1
+    assert origin.calls == 1
 
 
-async def test_parse_counts(tmp_path, monkeypatch):
+async def test_parse_counts(monkeypatch, mock_origin, cached_api):
     """A miss is parsed twice (the cache layer's check, then the client); a hit once.
     The cache layer never parses on a hit."""
     calls = []
@@ -692,20 +592,18 @@ async def test_parse_counts(tmp_path, monkeypatch):
         return real_parse(*args)
 
     monkeypatch.setattr(parsing_module, "parse_body", counting_parse)
-    counter = {"n": 0}
-    factory = _cache_factory(tmp_path, _counting_origin(counter))
-    async with BaseAPI("https://example.test", client_factory=factory) as api:
+    origin = mock_origin.counting()
+    async with cached_api(origin) as api:
         assert await api._get_json("entry/6OAV") == {"call": 1}  # miss
         assert calls == ["json", "json"]
         assert await api._get_json("entry/6OAV") == {"call": 1}  # hit
         assert calls == ["json", "json", "json"]
-    assert counter["n"] == 1
+    assert origin.calls == 1
 
 
-async def test_repaired_body_is_cached_for_replace_clients(tmp_path):
+async def test_repaired_body_is_cached_for_replace_clients(mock_origin, cached_api):
     """With decode_errors="replace" the cache uses the same setting, so a body it
     can repair is cached instead of being fetched again on every call."""
-    counter = {"n": 0}
     responses = [
         httpx.Response(
             200,
@@ -714,11 +612,214 @@ async def test_repaired_body_is_cached_for_replace_clients(tmp_path):
         )
     ]
 
-    factory = _cache_factory(tmp_path, _sequence_origin(counter, responses))
+    origin = mock_origin.sequence(*responses)
     config = ClientConfig(decode_errors="replace")
-    async with BaseAPI(
-        "https://example.test", config=config, client_factory=factory
-    ) as api:
+    async with cached_api(origin, config=config) as api:
         for _ in range(2):
             assert await api._get_json("entry/6OAV") == {"name": "M\ufffdller"}
-    assert counter["n"] == 1
+    assert origin.calls == 1
+
+
+async def test_cache_hits_take_no_rate_limit_token(
+    mock_origin,
+    counting_limiter,
+    cached_api,
+):
+    """A fully cached rerun isn't slowed down by the rate limiter."""
+    limiter = counting_limiter
+    origin = mock_origin.counting()
+    async with cached_api(origin, rate_limiter=limiter) as api:
+        for _ in range(3):
+            assert await api._get_json("entry/6OAV") == {"call": 1}
+    assert origin.calls == 1 and limiter.taken == 1
+
+
+async def test_tokens_match_requests_that_reach_the_network(
+    mock_origin,
+    counting_limiter,
+    cached_api,
+):
+    """Redirect hops through the cache each take a token, unless the cache answers."""
+    responses = {
+        "/start": httpx.Response(302, headers={"location": "/end"}),
+        "/end": httpx.Response(200, json={"id": "6OAV"}),
+    }
+    origin = mock_origin.routes(responses)
+    limiter = counting_limiter
+    async with cached_api(origin, rate_limiter=limiter) as api:
+        for _ in range(2):
+            assert await api._get_json("start") == {"id": "6OAV"}
+    # The 302 isn't cacheable, so it's fetched twice; /end comes from the cache.
+    assert [r.url.path for r in origin.requests] == ["/start", "/end", "/start"]
+    assert limiter.taken == len(origin.requests)
+
+
+@pytest.mark.parametrize("cls", [AlwaysCachePolicy, RFCCachePolicy])
+async def test_unusable_cached_body_is_replaced(cls, mock_origin, cached_api):
+    """A raw _get caches an error page as-is. A later _get_json of the same URL drops
+    that entry and fetches again instead of failing until it expires, and the fresh
+    body takes its place in the cache."""
+    headers = {"cache-control": "max-age=60"}
+    responses = [
+        httpx.Response(
+            200,
+            content=b"<html><body>Down for maintenance</body></html>",
+            headers={**headers, "content-type": "text/html"},
+        ),
+        httpx.Response(200, json={"id": "6OAV"}, headers=headers),
+    ]
+    origin = mock_origin.sequence(*responses)
+    async with cached_api(origin, cls) as api:
+        await api._get("entry/6OAV")  # stored as-is, like any raw _get
+        assert await api._get_json("entry/6OAV") == {"id": "6OAV"}
+        # The fresh body replaced the bad entry, so this one comes from the cache.
+        assert await api._get_json("entry/6OAV") == {"id": "6OAV"}
+    assert origin.calls == 2
+
+
+async def test_cache_recovery_shares_one_total_timeout(
+    monkeypatch,
+    mock_origin,
+    cached_api,
+):
+    """The first fetch and the one after a bad cached body share total_timeout."""
+    real_get_entries = AsyncSqliteStorage.get_entries
+
+    async def slow_get_entries(self, *args, **kwargs):
+        await asyncio.sleep(0.2)
+        return await real_get_entries(self, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSqliteStorage, "get_entries", slow_get_entries)
+
+    async def respond(n: int, request: httpx.Request) -> httpx.Response:
+        if n == 1:
+            return httpx.Response(
+                200,
+                content=b"<html><body>Down for maintenance</body></html>",
+                headers={"content-type": "text/html"},
+            )
+        await asyncio.sleep(0.2)
+        return httpx.Response(200, json={"id": "6OAV"})
+
+    config = ClientConfig(total_timeout=0.5)
+    async with cached_api(mock_origin(respond), config=config) as api:
+        await api._get("entry/6OAV")  # stores the error page as-is
+        # A 0.2 s lookup finds the bad page; the refetch is another 0.2 s lookup and
+        # a 0.2 s server. Each fetch fits in 0.5 s alone, but not both together.
+        with pytest.raises(TransientAPIError):
+            await api._get_json("entry/6OAV")
+
+
+async def test_refresh_keeps_a_replacement_stored_after_the_bad_entry(
+    mock_origin,
+    cached_api,
+):
+    """Two calls see the same bad entry. The first replaces it; the second's refresh
+    keeps that newer entry and is served from it, instead of deleting it and fetching
+    again."""
+    responses = [
+        httpx.Response(
+            200,
+            content=b"<html><body>Down for maintenance</body></html>",
+            headers={"content-type": "text/html"},
+        ),
+        httpx.Response(200, json={"id": "6OAV"}),
+    ]
+    origin = mock_origin.sequence(*responses)
+    async with cached_api(origin) as api:
+        await api._get("entry/6OAV")  # stores the error page as-is
+        bad = await api._get("entry/6OAV")  # what the second call saw
+        assert (
+            _call_context.came_from_cache(bad)
+            and _call_context.cached_at(bad) is not None
+        )
+        assert await api._get_json("entry/6OAV") == {"id": "6OAV"}  # first call
+        # The second call's refresh, using the entry it saw:
+        with (
+            parsing_module.expecting("json", "strict"),
+            _call_context.refreshing_cache(_call_context.cached_at(bad)),
+        ):
+            resp = await api._get("entry/6OAV")
+        assert resp.json() == {"id": "6OAV"} and _call_context.came_from_cache(resp)
+    assert origin.calls == 2
+
+
+async def test_query_credentials_partition_cache_without_persisting_secrets(
+    mock_origin,
+    make_api,
+    cache_factory,
+    assert_secrets_not_cached,
+):
+    """Keys passed as ClientConfig.query_credentials reach the server, give each key
+    its own cache, and are never written to the cache files."""
+    keys = ("sk-bill-0123456789", "sk-bob-9876543210")
+    responses = {
+        key: httpx.Response(200, json={"owner": owner})
+        for key, owner in zip(keys, ("bill", "bob"), strict=True)
+    }
+    origin = mock_origin.routes(responses, key=lambda r: r.url.params["api_key"])
+    factory = cache_factory(origin)
+    first, second = [
+        make_api(
+            config=ClientConfig(query_credentials={"api_key": key}),
+            client_factory=factory,
+        )
+        for key in keys
+    ]
+    async with first, second:
+        for _ in range(2):  # the second round comes from each client's own cache
+            assert await first._get_json("esearch", params={"term": "pdb"}) == {
+                "owner": "bill"
+            }
+            assert await second._get_json("esearch", params={"term": "pdb"}) == {
+                "owner": "bob"
+            }
+    assert [r.url.params["api_key"] for r in origin.requests] == list(keys)
+    assert all(r.url.params["term"] == "pdb" for r in origin.requests)
+    assert_secrets_not_cached(keys)
+
+
+async def test_redirect_credential_forwarding(mock_origin, cached_api):
+    """Test that a redirect to another origin must not forward configured query credentials."""
+    responses = {
+        "example.test": httpx.Response(
+            302, headers={"location": "https://other.test/end"}
+        ),
+        "other.test": httpx.Response(200, json={}),
+    }
+    origin = mock_origin.routes(responses, key=lambda r: r.url.host)
+    config = ClientConfig(query_credentials={"api_key": SECRET})
+    async with cached_api(origin, config=config) as api:
+        await api._get_json("start")
+    assert [r.url.host for r in origin.requests] == ["example.test", "other.test"]
+    assert origin.requests[0].url.params["api_key"] == SECRET
+    assert "api_key" not in origin.requests[1].url.params
+
+
+async def test_storage_error():
+    """Test that SQLite errors during streaming are handled and wrapped in a CacheStorageError with the request attached."""
+    from reqadence.api.cache import (
+        CacheStorageError,
+        _StorageErrorsInBody,
+    )
+
+    class BrokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"partial response"
+            raise sqlite3.OperationalError("database is locked")
+
+    request = httpx.Request("GET", BASE_URL)
+    stream = _StorageErrorsInBody(
+        BrokenStream(),
+        request,
+    )
+
+    with pytest.raises(CacheStorageError) as exc:
+        async for _ in stream:
+            pass
+
+    assert exc.value.request is request
+    assert isinstance(
+        exc.value.__cause__,
+        sqlite3.OperationalError,
+    )
