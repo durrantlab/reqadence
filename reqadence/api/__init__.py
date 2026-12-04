@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 University of Pittsburgh — Of the Commonwealth System of Higher Education
 # Source: https://github.com/durrantlab/reqadence
+
 """Initialize the API package."""
 
 from .base import (
@@ -8,25 +9,35 @@ from .base import (
     APIResponseType,
     BaseAPI,
     ClientConfig,
-    JSONValue,
     QueryParams,
+    gather_settled,
 )
 from .cache import AlwaysCachePolicy, CachePolicy, RFCCachePolicy
-from .errors import APIError, PermanentAPIError, TransientAPIError
+from .errors import (
+    APIError,
+    PermanentAPIError,
+    ResponseParseError,
+    TransientAPIError,
+    UnknownOutcomeError,
+)
+from .parsing import JSONValue
 from .retry import RetryPolicy
 
 __all__: list[str] = [
-    "BaseAPI",
-    "RetryPolicy",
-    "ClientConfig",
     "DEFAULT_RATE_PER_SECOND",
-    "APIResponseType",
-    "CachePolicy",
-    "RFCCachePolicy",
-    "AlwaysCachePolicy",
-    "JSONValue",
-    "QueryParams",
     "APIError",
+    "APIResponseType",
+    "AlwaysCachePolicy",
+    "BaseAPI",
+    "CachePolicy",
+    "ClientConfig",
+    "JSONValue",
     "PermanentAPIError",
+    "QueryParams",
+    "RFCCachePolicy",
+    "ResponseParseError",
+    "RetryPolicy",
     "TransientAPIError",
+    "UnknownOutcomeError",
+    "gather_settled",
 ]

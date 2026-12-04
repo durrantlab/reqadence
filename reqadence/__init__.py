@@ -2,13 +2,11 @@
 # Copyright 2026 University of Pittsburgh — Of the Commonwealth System of Higher Education
 # Source: https://github.com/durrantlab/reqadence
 
-"""Async foundation for REST API clients with  retries, rate limiting, and response caching."""
+"""Async foundation for REST API clients with retries, rate limiting, and response caching."""
 
 import os
 import sys
-from ast import literal_eval
 from importlib.metadata import PackageNotFoundError, version
-from typing import cast
 
 from loguru import logger
 
@@ -20,10 +18,11 @@ except PackageNotFoundError:
 
 logger.disable("reqadence")
 
-LOG_FORMAT = (
+
+LOG_FORMAT: str = (
     "<green>{time:HH:mm:ss}</green> | "
-    "<level>{level: <8}</level> | "
-    "<level>{message}</level>"
+    + "<level>{level: <8}</level> | "
+    + "<level>{message}</level>"
 )
 
 
@@ -34,13 +33,18 @@ def enable_logging(
     log_format: str = LOG_FORMAT,
     colorize: bool = True,
 ) -> None:
-    r"""Enable logging.
+    """Enable and configure Reqadence logging.
 
     Args:
-        level: Requested log level: `10` is debug, `20` is info.
-        file_path: Also write logs to files here.
+        level_set: Minimum logging level, such as 10 for DEBUG
+            or 20 for INFO.
+        stdout_set: Whether to write logs to standard output.
+        file_path: Optional path to a log file.
+        log_format: Format string for log messages.
+        colorize: Whether to enable colored log output.
     """
     handlers: list[dict[str, object]] = []
+
     if stdout_set:
         handlers.append(
             {
@@ -50,6 +54,7 @@ def enable_logging(
                 "colorize": colorize,
             }
         )
+
     if isinstance(file_path, str):
         handlers.append(
             {
@@ -59,13 +64,54 @@ def enable_logging(
                 "colorize": colorize,
             }
         )
+
     _ = logger.configure(handlers=handlers)  # pyright: ignore[reportArgumentType]
-    # https://loguru.readthedocs.io/en/stable/api/logger.html#loguru._logger.Logger.configure
     logger.enable("reqadence")
 
 
-if cast(bool, literal_eval(os.environ.get("REQADENCE_LOG", "False"))):
+def _read_bool_env(name: str, default: bool) -> bool:
+    """Read and validate a Boolean environment variable.
+
+    Args:
+        name: Environment variable name.
+        default: Value used when the variable is not set.
+
+    Returns:
+        The parsed Boolean value.
+
+    Raises:
+        ValueError: If the environment variable is not a valid Boolean.
+    """
+    value = os.environ.get(name)
+
+    if value is None:
+        return default
+
+    normalized = value.strip().lower()
+
+    if normalized in {"true", "1", "yes", "on"}:
+        return True
+
+    if normalized in {"false", "0", "no", "off"}:
+        return False
+
+    raise ValueError(f"{name} must be a Boolean value, got {value!r}")
+
+
+def _configure_logging_from_env() -> None:
+    """Configure Reqadence logging from environment variables."""
+    if not _read_bool_env("REQADENCE_LOG", default=False):
+        return
+
     level = int(os.environ.get("REQADENCE_LOG_LEVEL") or "20")
-    stdout = cast(bool, literal_eval(os.environ.get("REQADENCE_STDOUT") or "True"))
+    stdout = _read_bool_env("REQADENCE_STDOUT", default=True)
     log_file_path = os.environ.get("REQADENCE_LOG_FILE_PATH")
-    enable_logging(level, stdout, log_file_path)
+
+    enable_logging(
+        level_set=level,
+        stdout_set=stdout,
+        file_path=log_file_path,
+    )
+
+
+_configure_logging_from_env()

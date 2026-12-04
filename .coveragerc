@@ -1,7 +1,7 @@
 [run]
 branch = true
 data_file = .coverage
-source = "tests"
+source = "reqadence"
 
 [paths]
 source = reqadence
