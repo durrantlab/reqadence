@@ -11,24 +11,26 @@ retry and rate limiting.
 import asyncio
 import math
 import xml.etree.ElementTree as ET
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import TracebackType
-from typing import Any, Literal, Self, cast, override  # Literal: FIX-25; Any: FIX-29
+from typing import Literal, Self, cast, override
 
 import httpx
 from aiolimiter import AsyncLimiter
 from loguru import logger
 
-from reqadence.api import parsing  # FIX-29
+from reqadence.api import _call_context, parsing
 from reqadence.api.errors import (
     APIError,
     PermanentAPIError,
     ResponseParseError,
     TransientAPIError,
+    UnknownOutcomeError,
 )
-from reqadence.api.retry import RetryPolicy, parse_retry_after  # FIX-31
+from reqadence.api.parsing import JSONValue
+from reqadence.api.retry import RetryPolicy, parse_retry_after
 
 
 class APIResponseType(StrEnum):
@@ -88,6 +90,41 @@ def private_header_names(names: Iterable[str]) -> frozenset[str]:
     return frozenset(name.lower() for name in names) - PUBLIC_HEADERS
 
 
+def with_query_credentials(url: httpx.URL, credentials: Mapping[str, str]) -> httpx.URL:
+    """Add each query credential the URL doesn't already carry.
+    Args:
+        url: The request URL.
+        credentials: Query parameter names and their secret values.
+    Returns:
+        The URL with the missing credentials appended, or the same URL.
+    """
+    missing = [
+        (name, value) for name, value in credentials.items() if name not in url.params
+    ]
+    if not missing:
+        return url
+    return url.copy_with(params=[*url.params.multi_items(), *missing])
+
+
+def without_query_credentials(
+    url: httpx.URL, credentials: Mapping[str, str]
+) -> httpx.URL:
+    """Remove the credentials' exact name=value pairs from the URL, leaving any other
+    value of the same name (a different service's own key, say) alone.
+    Args:
+        url: The request URL.
+        credentials: Query parameter names and their secret values.
+    Returns:
+        The URL without the credentials, or the same URL.
+    """
+    secrets = set(credentials.items())
+    pairs = url.params.multi_items()
+    kept = [pair for pair in pairs if pair not in secrets]
+    if len(kept) == len(pairs):
+        return url
+    return url.copy_with(params=kept)
+
+
 _IDEMPOTENT_METHODS: frozenset[str] = frozenset(
     {"GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"}
 )
@@ -104,17 +141,22 @@ _NOT_SENT_ERRORS: tuple[type[httpx.RequestError], ...] = (
 _CANNOT_SUCCEED_ERRORS: tuple[type[httpx.RequestError], ...] = (
     httpx.UnsupportedProtocol,
     httpx.TooManyRedirects,
+    httpx.LocalProtocolError,
 )
 """RequestError subclasses that are reported as PermanentAPIError at once, not retried."""
 
-type JSONValue = (
-    str | int | float | bool | None | dict[str, "JSONValue"] | list["JSONValue"]
-)
-
-"""Alias for any value representable in JSON to allow type hinting of JSON responses."""
-
 type QueryParams = dict[str, str | int | float | bool | None]
 """Alias for query parameters to allow type hinting of query parameters in requests."""
+
+
+def _valid_query_credentials(value: object) -> bool:
+    """Validate credentials supplied by callers."""
+    if value is None:
+        return True
+    if not isinstance(value, Mapping):
+        return False
+    mapping = cast(Mapping[object, object], value)
+    return all(isinstance(k, str) and isinstance(v, str) for k, v in mapping.items())
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,8 +181,12 @@ class ClientConfig:
     """Extra allowed headers merged over the defaults (e.g. a contact User-Agent
     or Authorization). """
 
+    query_credentials: dict[str, str] | None = field(default=None, repr=False)
+    """Query parameters that carry credentials, e.g. `{"api_key": "..."}` for APIs
+    that take keys in the URL. Thus, they are not cached and are sent only to the base_url's origin, including redirect hops."""
+
     decode_errors: Literal["strict", "replace"] = "strict"
-    """Configure how `_get_json` / `_get_xml` handle invalid UTF-8: "strict" raises
+    """Configure how the XML and JSON parsers handle invalid UTF-8: "strict" raises
     `ResponseParseError` when invalid UTF-8 is encountered, "replace" substitutes U+FFFD and logs a warning."""
 
     total_timeout: float | None = None
@@ -165,6 +211,8 @@ class ClientConfig:
             raise ValueError(
                 f"total_timeout must be None or a finite number > 0, got {self.total_timeout}"
             )
+        if not _valid_query_credentials(self.query_credentials):
+            raise ValueError("query_credentials must map str names to str values")
         if self.decode_errors not in ("strict", "replace"):
             raise ValueError(
                 f'decode_errors must be "strict" or "replace", got {self.decode_errors!r}'
@@ -193,6 +241,8 @@ class BaseAPI:
                 Defaults to [ClientConfig][api.base.ClientConfig] if none is provided.
             rate_limiter: AsyncLimiter instance for rate limiting. Defaults to
                 [DEFAULT_RATE_PER_SECOND][api.base.DEFAULT_RATE_PER_SECOND] If none is provided.
+                Every request that reaches the network takes one token, redirect hops
+                included; with a cache hit, taking none.
             client_factory: A callable that returns an `httpx.AsyncClient` instance.
             sleep: A callable for sleeping between retries. Defaults to `asyncio.sleep`.
         """
@@ -208,14 +258,58 @@ class BaseAPI:
         self._private_headers: frozenset[str] = (
             CREDENTIAL_HEADERS | private_header_names(self.config.headers or {})
         )
+        self._query_credentials: dict[str, str] = dict(
+            self.config.query_credentials or {}
+        )
+        extra: dict[str, dict[str, str]] = (
+            {"params": dict(self._query_credentials)} if self._query_credentials else {}
+        )
         self._client: httpx.AsyncClient = client_factory(
             base_url=self.base_url,
             headers=self._default_headers(),
             timeout=self.config.timeout,
             follow_redirects=True,
-            event_hooks={"request": [self._drop_credentials]},
+            event_hooks={
+                "request": [self._drop_credentials, _call_context.rate_limit_hook],
+                "response": [_call_context.update_response_status],
+            },
+            **extra,
         )
+        self._add_hooks()
         self._sleep: Callable[[float], Awaitable[None]] = sleep
+
+    def _add_hooks(self) -> None:
+        """Install Reqadence hooks while preserving custom client hooks.
+
+        Skip rate limiting and query credential hooks for cached clients.
+        Run credential removal last and response tracking first.
+        """
+        if self._query_credentials and not _call_context.is_cache_client(self._client):
+            secrets = set(self._query_credentials.items())
+            self._client.params = httpx.QueryParams(
+                [p for p in self._client.params.multi_items() if p not in secrets]
+            )
+        hooks = self._client.event_hooks
+        ours = (
+            self._drop_credentials,
+            self._add_query_credentials,
+            _call_context.rate_limit_hook,
+        )
+        request_hooks = [h for h in hooks.get("request", []) if h not in ours]
+        if not _call_context.is_cache_client(self._client):
+            request_hooks.append(_call_context.rate_limit_hook)
+            if self._query_credentials:
+                request_hooks.append(self._add_query_credentials)
+        request_hooks.append(self._drop_credentials)
+        response_hooks = [_call_context.update_response_status] + [
+            h
+            for h in hooks.get("response", [])
+            if h is not _call_context.update_response_status
+        ]
+        self._client.event_hooks = {
+            "request": request_hooks,
+            "response": response_hooks,
+        }
 
     def _default_headers(self) -> dict[str, str]:
         """Return default request headers for the session.
@@ -237,21 +331,55 @@ class BaseAPI:
             headers.update({k.lower(): v for k, v in self.config.headers.items()})
         return headers
 
+    async def _add_query_credentials(self, request: httpx.Request) -> None:
+        """Add the query credentials to requests for base_url's origin, including
+        redirect hops, whose URL comes from the Location header without them."""
+        url = request.url
+        if (url.scheme, url.host, url.port) == self._origin:
+            request.url = with_query_credentials(url, self._query_credentials)
+
     async def _drop_credentials(self, request: httpx.Request) -> None:
         """Strip private headers (credentials, and every configured header not in
-        PUBLIC_HEADERS) from requests to a different origin than base_url."""
+        PUBLIC_HEADERS) and the query credentials from requests to a different origin
+        than base_url.
+        Args:
+            request: The request to strip credentials from.
+        Returns:
+            None
+        """
         url = request.url
         if (url.scheme, url.host, url.port) != self._origin:
             private = [
                 name
-                for name in request.headers.keys()
+                for name in request.headers
                 if name.lower() in self._private_headers
             ]
             for name in private:
                 del request.headers[name]
+            if self._query_credentials:
+                request.url = without_query_credentials(url, self._query_credentials)
+
+    @staticmethod
+    def _may_have_been_processed(
+        idempotent: bool, state: _call_context.CallState | None
+    ) -> bool:
+        """Whether a failed non-idempotent request may already have been processed,
+        because a request of this attempt (e.g. its redirect) got a response.
+        Args:
+            idempotent: Whether the request is idempotent.
+            state: The current call state, or None if not in a call context.
+        Returns:
+                True if the request may have been processed, False otherwise.
+        """
+        return not idempotent and state is not None and state.answered
 
     def _classify(self, resp: httpx.Response) -> _Action:
-        """Classify the action to take based on the HTTP status code."""
+        """Classify the action to take based on the HTTP status code.
+        Args:
+            resp: The HTTP response to classify.
+        Returns:
+            The action to take.
+        """
         if resp.status_code in self.config.retry_policy.retryable_status_codes:
             return _Action.RETRY
         if not resp.is_success:
@@ -302,31 +430,41 @@ class BaseAPI:
             params: Query-string parameters.
             json: JSON body (for POST/PUT).
             idempotent: Whether the request would be resend after a TransientAPIError. Defaults to True for GET,
-                HEAD, OPTIONS, PUT, DELETE and TRACE, and False otherwise.
+                HEAD, OPTIONS, PUT, DELETE and TRACE, and False otherwise. A
+                non-idempotent request is never resent once any request of the
+                attempt, redirect hops included, got a response.
 
         Returns:
            Successful `httpx.Response` object.
 
         Raises:
             PermanentAPIError: When a non-retryable HTTP status code is returned.
+            UnknownOutcomeError: When a non-idempotent request fails after it may
+                already have been processed (it is not resent), including a permanent
+                error after a redirect and running out of `ClientConfig.total_timeout`.
             TransientAPIError: When all retry attempts are exhausted, a transport error
-                occurs, a non-idempotent request fails after it may already have
-                been processed (it is not resent), or the call takes longer than
-                `ClientConfig.total_timeout`.
+                occurs, or the call takes longer than `ClientConfig.total_timeout`,
+                and nothing was processed that a retry could repeat.
         """
-        try:
-            async with asyncio.timeout(self.config.total_timeout):
-                return await self._send_with_retries(
-                    method, url, params, json, idempotent
+        if idempotent is None:
+            idempotent = method.upper() in _IDEMPOTENT_METHODS
+        with _call_context.deadline(self.config.total_timeout) as when:
+            try:
+                with _call_context.calling(self.rate_limiter):
+                    async with asyncio.timeout_at(when):
+                        return await self._send_with_retries(
+                            method, url, params, json, idempotent
+                        )
+            except TimeoutError as exc:
+                logger.error(
+                    "{method} {url} took longer than total_timeout ({limit} s).",
+                    method=method.upper(),
+                    url=url,
+                    limit=self.config.total_timeout,
                 )
-        except TimeoutError as exc:
-            logger.error(
-                "{method} {url} took longer than total_timeout ({limit} s).",
-                method=method.upper(),
-                url=url,
-                limit=self.config.total_timeout,
-            )
-            raise TransientAPIError(url=url) from exc
+                if not idempotent:  # it may have been in flight
+                    raise UnknownOutcomeError(url=url) from exc
+                raise TransientAPIError(url=url) from exc
 
     async def _send_with_retries(
         self,
@@ -334,28 +472,32 @@ class BaseAPI:
         url: str,
         params: QueryParams | None,
         json: JSONValue | None,
-        idempotent: bool | None,
+        idempotent: bool,
     ) -> httpx.Response:
         """Run the attempts for `_request` (see there for arguments and errors)."""
         last_exception: Exception | None = None
         last_resp: httpx.Response | None = None
         max_attempts = self.config.retry_policy.max_attempts
-        if idempotent is None:
-            idempotent = method.upper() in _IDEMPOTENT_METHODS
+        state = _call_context.current_call()
         for attempt in range(1, max_attempts + 1):
+            if state is not None:
+                state.answered = False
             try:
-                async with self.rate_limiter:
-                    resp = await self._client.request(
-                        method,
-                        url,
-                        params=params,
-                        json=json,
-                    )
+                resp = await self._client.request(
+                    method,
+                    url,
+                    params=params,
+                    json=json,
+                )
             except httpx.InvalidURL as exc:
                 logger.error("Invalid URL {url!r}: {exc}", url=url, exc=exc)
+                if self._may_have_been_processed(idempotent, state):
+                    raise UnknownOutcomeError(url=url) from exc
                 raise PermanentAPIError(url=url) from exc
             except _CANNOT_SUCCEED_ERRORS as exc:
                 logger.error("Request to {url} can't succeed: {exc}", url=url, exc=exc)
+                if self._may_have_been_processed(idempotent, state):
+                    raise UnknownOutcomeError(url=url) from exc
                 raise PermanentAPIError(url=url) from exc
             except httpx.RequestError as exc:
                 last_exception = exc
@@ -367,8 +509,17 @@ class BaseAPI:
                     max=max_attempts,
                     exc=exc,
                 )
-                if not idempotent and not isinstance(exc, _NOT_SENT_ERRORS):
-                    raise TransientAPIError(url=url) from exc
+                if not idempotent:
+                    if self._may_have_been_processed(idempotent, state):
+                        logger.error(
+                            "Not resending {method} {url}: an earlier request of this "
+                            + "attempt got a response, so it may already have been processed.",
+                            method=method.upper(),
+                            url=url,
+                        )
+                        raise UnknownOutcomeError(url=url) from exc
+                    if not isinstance(exc, _NOT_SENT_ERRORS):
+                        raise UnknownOutcomeError(url=url) from exc
             else:
                 last_resp = resp
                 last_exception = None
@@ -381,18 +532,24 @@ class BaseAPI:
                             url=url,
                             code=resp.status_code,
                         )
+                        if not idempotent and resp.history:
+                            raise UnknownOutcomeError(
+                                url=url, status_code=resp.status_code, response=resp
+                            )
                         raise PermanentAPIError(
                             url=url, status_code=resp.status_code, response=resp
                         )
                     case _Action.RETRY:
-                        if not idempotent and resp.status_code not in (408, 429):
+                        if not idempotent and (
+                            resp.history or resp.status_code not in (408, 429)
+                        ):
                             logger.error(
                                 "Not resending {method} {url} after HTTP {code}: it may already have been processed.",
                                 method=method.upper(),
                                 url=url,
                                 code=resp.status_code,
                             )
-                            raise TransientAPIError(
+                            raise UnknownOutcomeError(
                                 url=url,
                                 status_code=resp.status_code,
                                 response=resp,
@@ -410,7 +567,7 @@ class BaseAPI:
                     assert last_resp is not None
                     logger.error(
                         "Giving up on {url}: HTTP {code} asked to wait {after!r} "
-                        "(Retry-After), longer than max_backoff ({cap} s).",
+                        + "(Retry-After), longer than max_backoff ({cap} s).",
                         url=url,
                         code=last_resp.status_code,
                         after=last_resp.headers.get("retry-after"),
@@ -457,8 +614,11 @@ class BaseAPI:
 
     async def _get_parsed(
         self, kind: Literal["json", "xml"], url: str, params: QueryParams | None
-    ) -> Any:
+    ) -> parsing.ParsedBody:
         """GET and parse a response body as JSON or XML.
+
+        If the body is unusable and came from the outdated cache, the cached entry is dropped and the request is sent
+        once more; a usable fresh response replaces the entry in the cache.
         Args:
             kind: "json" or "xml", the expected response format.
             url: Full request URL.
@@ -467,20 +627,44 @@ class BaseAPI:
             The parsed response body. None means the body was JSON `null`, or the
                 server answered 204 No Content.
         Raises:
-            ResponseParseError: If the body isn't valid JSON or XML, is an HTML page,
-                or (with `decode_errors="strict"`) contains invalid UTF-8.
-            PermanentAPIError: When a non-retryable HTTP status code is returned.
-            TransientAPIError: When the request still fails after all retries.
+                ResponseParseError: Invalid JSON, XML, HTML response, or
+                    invalid UTF-8 in strict mode.
+                PermanentAPIError: Non-retryable HTTP failure.
+                TransientAPIError: Retries exhausted or request timeout.
         """
         decode_errors = self.config.decode_errors
-        with parsing.expecting(kind, decode_errors):
-            resp = await self._get(url, params=params)
+        with _call_context.deadline(self.config.total_timeout):
+            with parsing.expecting(kind, decode_errors):
+                resp = await self._get(url, params=params)
+            try:
+                return self._parse_response(kind, url, resp)
+            except ResponseParseError:
+                if not _call_context.came_from_cache(resp):
+                    raise
+            logger.warning(
+                "The unusable {kind} from {url} came from the cache; replacing the cached entry.",
+                kind=kind.upper(),
+                url=url,
+            )
+            stale_before = _call_context.cached_at(resp)
+            with (
+                parsing.expecting(kind, decode_errors),
+                _call_context.refreshing_cache(stale_before),
+            ):
+                resp = await self._get(url, params=params)
+            return self._parse_response(kind, url, resp)
+
+    def _parse_response(
+        self, kind: Literal["json", "xml"], url: str, resp: httpx.Response
+    ) -> parsing.ParsedBody:
+        """Parse a successful response's body as JSON or XML (see `_get_parsed`)."""
         if resp.status_code == 204:
             return None
+        decode_errors = self.config.decode_errors
         try:
             parsed, repaired = parsing.read_body(
                 kind,
-                resp.headers.get("content-type", ""),
+                cast(str, resp.headers.get("content-type", "")),
                 resp.content,
                 decode_errors,
             )
