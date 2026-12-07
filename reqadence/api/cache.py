@@ -28,7 +28,8 @@ from hishel import (
 )
 from hishel.httpx import AsyncCacheTransport
 
-from reqadence.api import _call_context, parsing
+import reqadence.api._call_context as _call_context
+import reqadence.api.parsing as parsing
 from reqadence.api.base import private_header_names, with_query_credentials
 
 _UNUSABLE_HEADER = "x-reqadence-unusable"

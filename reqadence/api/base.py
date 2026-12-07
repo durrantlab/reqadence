@@ -21,7 +21,8 @@ import httpx
 from aiolimiter import AsyncLimiter
 from loguru import logger
 
-from reqadence.api import _call_context, parsing
+import reqadence.api._call_context as _call_context
+import reqadence.api.parsing as parsing
 from reqadence.api.errors import (
     APIError,
     PermanentAPIError,
@@ -342,6 +343,7 @@ class BaseAPI:
         """Strip private headers (credentials, and every configured header not in
         PUBLIC_HEADERS) and the query credentials from requests to a different origin
         than base_url.
+
         Args:
             request: The request to strip credentials from.
         Returns:
@@ -351,7 +353,7 @@ class BaseAPI:
         if (url.scheme, url.host, url.port) != self._origin:
             private = [
                 name
-                for name in request.headers
+                for name in request.headers.keys()
                 if name.lower() in self._private_headers
             ]
             for name in private:
