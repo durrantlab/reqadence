@@ -18,7 +18,13 @@ from hishel.httpx import AsyncCacheTransport
 import reqadence.api.parsing as parsing_module
 from reqadence.api import _call_context
 from reqadence.api.base import APIResponseType, ClientConfig, gather_settled
-from reqadence.api.cache import AlwaysCachePolicy, CachePolicy, RFCCachePolicy
+from reqadence.api.cache import (
+    AlwaysCachePolicy,
+    CachePolicy,
+    CacheStorageError,
+    RFCCachePolicy,
+    _StorageErrorsInBody,
+)
 from reqadence.api.errors import (
     PermanentAPIError,
     ResponseParseError,
@@ -62,6 +68,9 @@ async def test_repeat_get_without_cache_headers(
     mock_origin,
     cached_api,
 ):
+    """Test that repeated GETs respect the selected policy when cache headers are
+    absent.
+    """
     origin = mock_origin.counting()
     async with cached_api(origin, policy) as api:
         a = await api._get_json("entry/6OAV")
@@ -127,6 +136,7 @@ async def test_private_headers_partition_cache_protection(
     cache_factory,
     assert_secrets_not_cached,
 ):
+    """Test that private headers isolate cached responses without storing credentials."""
     responses = {
         credential: httpx.Response(200, json={"owner": owner})
         for credential, owner in zip(credentials, owners, strict=True)
@@ -795,21 +805,19 @@ async def test_redirect_credential_forwarding(mock_origin, cached_api):
     assert "api_key" not in origin.requests[1].url.params
 
 
+class _BrokenStream(httpx.AsyncByteStream):
+    """Simulate a SQLite error after a partial response has been streamed."""
+
+    async def __aiter__(self):
+        yield b"partial response"
+        raise sqlite3.OperationalError("database is locked")
+
+
 async def test_storage_error():
     """Test that SQLite errors during streaming are handled and wrapped in a CacheStorageError with the request attached."""
-    from reqadence.api.cache import (
-        CacheStorageError,
-        _StorageErrorsInBody,
-    )
-
-    class BrokenStream(httpx.AsyncByteStream):
-        async def __aiter__(self):
-            yield b"partial response"
-            raise sqlite3.OperationalError("database is locked")
-
     request = httpx.Request("GET", BASE_URL)
     stream = _StorageErrorsInBody(
-        BrokenStream(),
+        _BrokenStream(),
         request,
     )
 

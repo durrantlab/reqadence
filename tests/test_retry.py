@@ -36,6 +36,7 @@ from reqadence.api.retry import RetryPolicy, parse_retry_after
     ],
 )
 def test_invalid_config_raises(kwargs):
+    """Test that invalid RetryPolicy configuration values raise ValueError."""
     with pytest.raises(ValueError):
         RetryPolicy(**kwargs)
 
