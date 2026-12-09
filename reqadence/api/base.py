@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import partial
 from types import TracebackType
 from typing import Literal, Self, cast, override
 
@@ -23,6 +24,7 @@ from loguru import logger
 
 import reqadence.api._call_context as _call_context
 import reqadence.api.parsing as parsing
+from reqadence.api._security import redact_url
 from reqadence.api.errors import (
     APIError,
     PermanentAPIError,
@@ -362,7 +364,7 @@ class BaseAPI:
                 request.url = without_query_credentials(url, self._query_credentials)
 
     @staticmethod
-    def _may_have_been_processed(
+    def _possibly_processed(
         idempotent: bool, state: _call_context.CallState | None
     ) -> bool:
         """Whether a failed non-idempotent request may already have been processed,
@@ -409,8 +411,7 @@ class BaseAPI:
                     return None
                 return seconds
             logger.warning(
-                "Invalid Retry-After header value: {value}. Falling back to backoff delay.",
-                value=retry_after,
+                "Invalid Retry-After header value. Falling back to backoff delay.",
             )
         return self.config.retry_policy.backoff_delay(attempt)
 
@@ -461,12 +462,12 @@ class BaseAPI:
                 logger.error(
                     "{method} {url} took longer than total_timeout ({limit} s).",
                     method=method.upper(),
-                    url=url,
+                    url=redact_url(url),
                     limit=self.config.total_timeout,
                 )
                 if not idempotent:  # it may have been in flight
-                    raise UnknownOutcomeError(url=url) from exc
-                raise TransientAPIError(url=url) from exc
+                    raise UnknownOutcomeError(url=url, original_error=exc) from None
+                raise TransientAPIError(url=url, original_error=exc) from None
 
     async def _send_with_retries(
         self,
@@ -492,36 +493,44 @@ class BaseAPI:
                     json=json,
                 )
             except httpx.InvalidURL as exc:
-                logger.error("Invalid URL {url!r}: {exc}", url=url, exc=exc)
-                if self._may_have_been_processed(idempotent, state):
-                    raise UnknownOutcomeError(url=url) from exc
-                raise PermanentAPIError(url=url) from exc
+                logger.error(
+                    "Invalid URL {url!r}: {exc}",
+                    url=redact_url(url),
+                    exc=type(exc).__name__,
+                )
+                if self._possibly_processed(idempotent, state):
+                    raise UnknownOutcomeError(url=url, original_error=exc) from None
+                raise PermanentAPIError(url=url, original_error=exc) from None
             except _CANNOT_SUCCEED_ERRORS as exc:
-                logger.error("Request to {url} can't succeed: {exc}", url=url, exc=exc)
-                if self._may_have_been_processed(idempotent, state):
-                    raise UnknownOutcomeError(url=url) from exc
-                raise PermanentAPIError(url=url) from exc
+                logger.error(
+                    "Request to {url} can't succeed: {exc}",
+                    url=redact_url(url),
+                    exc=type(exc).__name__,
+                )
+                if self._possibly_processed(idempotent, state):
+                    raise UnknownOutcomeError(url=url, original_error=exc) from None
+                raise PermanentAPIError(url=url, original_error=exc) from None
             except httpx.RequestError as exc:
                 last_exception = exc
                 last_resp = None
                 logger.error(
                     "Request error for {url} (attempt {n}/{max}): {exc}",
-                    url=url,
+                    url=redact_url(url),
                     n=attempt,
                     max=max_attempts,
-                    exc=exc,
+                    exc=type(exc).__name__,
                 )
                 if not idempotent:
-                    if self._may_have_been_processed(idempotent, state):
+                    if self._possibly_processed(idempotent, state):
                         logger.error(
                             "Not resending {method} {url}: an earlier request of this "
                             + "attempt got a response, so it may already have been processed.",
                             method=method.upper(),
-                            url=url,
+                            url=redact_url(url),
                         )
-                        raise UnknownOutcomeError(url=url) from exc
+                        raise UnknownOutcomeError(url=url, original_error=exc) from None
                     if not isinstance(exc, _NOT_SENT_ERRORS):
-                        raise UnknownOutcomeError(url=url) from exc
+                        raise UnknownOutcomeError(url=url, original_error=exc) from None
             else:
                 last_resp = resp
                 last_exception = None
@@ -531,7 +540,7 @@ class BaseAPI:
                     case _Action.FAIL:
                         logger.error(
                             "Request failed for {url} with HTTP {code}.",
-                            url=url,
+                            url=redact_url(url),
                             code=resp.status_code,
                         )
                         if not idempotent and resp.history:
@@ -548,7 +557,7 @@ class BaseAPI:
                             logger.error(
                                 "Not resending {method} {url} after HTTP {code}: it may already have been processed.",
                                 method=method.upper(),
-                                url=url,
+                                url=redact_url(url),
                                 code=resp.status_code,
                             )
                             raise UnknownOutcomeError(
@@ -558,7 +567,7 @@ class BaseAPI:
                             )
                         logger.warning(
                             "Retrying {url} after HTTP {code} ({n}/{max})",
-                            url=url,
+                            url=redact_url(url),
                             code=resp.status_code,
                             n=attempt,
                             max=max_attempts,
@@ -568,11 +577,10 @@ class BaseAPI:
                 if delay is None:
                     assert last_resp is not None
                     logger.error(
-                        "Giving up on {url}: HTTP {code} asked to wait {after!r} "
+                        "Giving up on {url}: HTTP {code} asked to wait "
                         + "(Retry-After), longer than max_backoff ({cap} s).",
-                        url=url,
+                        url=redact_url(url),
                         code=last_resp.status_code,
-                        after=last_resp.headers.get("retry-after"),
                         cap=self.config.retry_policy.max_backoff,
                     )
                     raise TransientAPIError(
@@ -580,18 +588,21 @@ class BaseAPI:
                     )
                 logger.info("Waiting {delay:.2f} seconds before retrying.", delay=delay)
                 await self._sleep(delay)
-        tail_msg = f"Last exception: {last_exception}" if last_exception else ""
+        tail_msg = (
+            f"Last exception: {type(last_exception).__name__}" if last_exception else ""
+        )
         logger.error(
             "All {max} attempts failed for {url}. {tail}",
             max=max_attempts,
-            url=url,
+            url=redact_url(url),
             tail=tail_msg,
         )
         raise TransientAPIError(
             url=url,
             status_code=last_resp.status_code if last_resp is not None else None,
             response=last_resp,
-        ) from last_exception
+            original_error=last_exception,
+        ) from None
 
     async def _get(self, url: str, params: QueryParams | None = None) -> httpx.Response:
         """Shorthand for a GET request."""
@@ -634,27 +645,63 @@ class BaseAPI:
                 PermanentAPIError: Non-retryable HTTP failure.
                 TransientAPIError: Retries exhausted or request timeout.
         """
-        decode_errors = self.config.decode_errors
+        return await self._get_validated(
+            url,
+            params,
+            kind=kind,
+            parse=partial(self._parse_response, kind, url),
+        )
+
+    async def _get_validated[T](
+        self,
+        url: str,
+        params: QueryParams | None = None,
+        *,
+        kind: parsing.BodyKind | None,
+        parse: Callable[[httpx.Response], T],
+        invalid_errors: tuple[type[Exception], ...] = (ResponseParseError,),
+        validate_cache: bool = False,
+    ) -> T:
+        """Retrieve and validate a response, replacing an unusable cached record once.
+
+        When requested, run the same parser before cache admission. Only the
+        declared validation failures cause refresh; programming errors propagate.
+        A fresh invalid response is never automatically retried here.
+        """
+
+        def accepts(response: httpx.Response) -> bool:
+            try:
+                _ = parse(response)
+            except invalid_errors:
+                return False
+            return True
+
         with _call_context.deadline(self.config.total_timeout):
-            with parsing.expecting(kind, decode_errors):
+            with parsing.expecting(
+                kind,
+                self.config.decode_errors,
+                response_check=accepts if validate_cache else None,
+            ):
                 resp = await self._get(url, params=params)
             try:
-                return self._parse_response(kind, url, resp)
-            except ResponseParseError:
+                return parse(resp)
+            except invalid_errors:
                 if not _call_context.came_from_cache(resp):
                     raise
             logger.warning(
-                "The unusable {kind} from {url} came from the cache; replacing the cached entry.",
-                kind=kind.upper(),
-                url=url,
+                "The unusable response from {url} came from the cache; replacing the cached entry.",
+                url=redact_url(url),
             )
-            stale_before = _call_context.cached_at(resp)
             with (
-                parsing.expecting(kind, decode_errors),
-                _call_context.refreshing_cache(stale_before),
+                parsing.expecting(
+                    kind,
+                    self.config.decode_errors,
+                    response_check=accepts if validate_cache else None,
+                ),
+                _call_context.refreshing_cache(_call_context.cached_at(resp)),
             ):
                 resp = await self._get(url, params=params)
-            return self._parse_response(kind, url, resp)
+            return parse(resp)
 
     def _parse_response(
         self, kind: Literal["json", "xml"], url: str, resp: httpx.Response
@@ -674,17 +721,20 @@ class BaseAPI:
             logger.error(
                 "Unusable {kind} from {url}: {reason}",
                 kind=kind.upper(),
-                url=url,
-                reason=exc,
+                url=redact_url(url),
+                reason=type(exc).__name__,
             )
             raise ResponseParseError(
-                url=url, status_code=resp.status_code, response=resp
-            ) from (exc.__cause__ or exc)
+                url=url,
+                status_code=resp.status_code,
+                response=resp,
+                original_error=exc.__cause__ or exc,
+            ) from None
         if repaired:
             logger.warning(
                 "Invalid UTF-8 bytes in {kind} from {url} were replaced with U+FFFD.",
                 kind=kind.upper(),
-                url=url,
+                url=redact_url(url),
             )
         return parsed
 
@@ -745,7 +795,7 @@ class BaseAPI:
     @override
     def __repr__(self) -> str:
         """Return the class and base URL for debugging purposes."""
-        return f"{self.__class__.__name__}(base_url={self.base_url!r})"
+        return f"{self.__class__.__name__}(base_url={redact_url(self.base_url)!r})"
 
 
 async def gather_settled[T](*calls: Awaitable[T]) -> list[T | APIError]:

@@ -9,6 +9,7 @@ import email.utils
 import json
 import random
 import time
+import traceback
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta
 
@@ -285,7 +286,7 @@ async def test_retry_exhaustion(
     else:
         assert exc.value.status_code is None
         assert exc.value.response is None
-        assert isinstance(exc.value.__cause__, failure)
+        assert isinstance(exc.value.original_error, failure)
 
 
 async def test_permanent_error_raises_immediately_and_keeps_response(
@@ -867,7 +868,7 @@ async def test_requests_that_cannot_succeed_are_not_retried(
         with pytest.raises(PermanentAPIError) as exc:
             await api._get("thing")
     assert handler.calls == 1 and sleep_recorder.calls == []
-    assert isinstance(exc.value.__cause__, error)
+    assert isinstance(exc.value.original_error, error)
 
 
 @pytest.mark.parametrize("loop", [False, True], ids=["success", "loop"])
@@ -1086,3 +1087,52 @@ async def test_query_credentials_never_reach_another_service(mock_origin, make_a
     assert "api_key" not in requests[0].url.params
     assert requests[0].url.params["q"] == "1"
     assert requests[1].url.params.get_list("api_key") == ["theirs"]
+
+
+@pytest.mark.parametrize(
+    "failure", [httpx.ConnectError, httpx.UnsupportedProtocol, httpx.InvalidURL]
+)
+async def test_transport_error_diagnostics_redact_credentials(
+    failure, retrying_api, log_lines
+):
+    """Test that request failures hide secrets in messages, logs and tracebacks."""
+
+    def respond(request):
+        assert request.url.params["api_key"] == SECRET
+        raise failure(f"Request failed at {request.url}")
+
+    url = f"https://example.test/entry?api_key={SECRET}"
+    async with retrying_api(respond, max_attempts=2) as api:
+        with pytest.raises(APIError) as exc:
+            await api._get(url)
+    assert isinstance(exc.value.original_error, failure)
+    assert exc.value.url == "https://example.test/entry"
+    assert SECRET not in str(exc.value) and SECRET not in repr(exc.value)
+    assert SECRET not in "".join(traceback.format_exception(exc.value))
+    assert all(SECRET not in line for line in log_lines)
+    assert exc.value.__cause__ is None
+
+
+async def test_retry_after_diagnostics_redact_untrusted_header(
+    mock_origin, retrying_api, log_lines
+):
+    """Test that an invalid Retry-After header is not copied into logs."""
+    origin = mock_origin.fail_then_succeed(1, 429, headers={"retry-after": SECRET})
+    async with retrying_api(origin) as api:
+        assert await api._get_json("entry") == {"ok": True}
+    assert any("Invalid Retry-After" in line for line in log_lines)
+    assert all(SECRET not in line for line in log_lines)
+
+
+async def test_parse_error_diagnostics_redact_credentials(
+    mock_origin, make_api, log_lines
+):
+    """Test that parser failures hide credentials while retaining diagnostics."""
+    origin = mock_origin.reply(200, content=b"not json")
+    async with make_api(origin) as api:
+        with pytest.raises(ResponseParseError) as exc:
+            await api._get_json(f"entry?api_key={SECRET}")
+    assert exc.value.url == "entry"
+    assert isinstance(exc.value.original_error, json.JSONDecodeError)
+    assert SECRET not in "".join(traceback.format_exception(exc.value))
+    assert all(SECRET not in line for line in log_lines)

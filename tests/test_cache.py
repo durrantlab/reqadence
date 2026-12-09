@@ -23,6 +23,7 @@ from reqadence.api.cache import (
     CachePolicy,
     CacheStorageError,
     RFCCachePolicy,
+    _AddCredentials,
     _StorageErrorsInBody,
 )
 from reqadence.api.errors import (
@@ -830,3 +831,30 @@ async def test_storage_error():
         exc.value.__cause__,
         sqlite3.OperationalError,
     )
+
+
+@pytest.mark.parametrize("query_credentials", [{}, {"api_key": SECRET}])
+async def test_credential_transport_preserves_original_request(query_credentials):
+    """Test that private headers and query keys are attached to a separate request."""
+    original = httpx.Request("GET", BASE_URL + "/entry")
+    seen = []
+
+    def respond(request):
+        seen.append(request)
+        return httpx.Response(200)
+
+    transport = _AddCredentials(
+        httpx.MockTransport(respond),
+        {"x-api-key": SECRET},
+        query_credentials,
+        ("https", "example.test", None),
+    )
+    try:
+        await transport.handle_async_request(original)
+    finally:
+        await transport.aclose()
+    assert len(seen) == 1 and seen[0] is not original
+    assert seen[0].headers["x-api-key"] == SECRET
+    assert dict(seen[0].url.params) == query_credentials
+    assert "x-api-key" not in original.headers
+    assert not original.url.query

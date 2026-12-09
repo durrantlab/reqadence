@@ -7,6 +7,8 @@
 
 import httpx
 
+from reqadence.api._security import redact_url
+
 
 class APIError(Exception):
     """Base class for API failures, distinguishing retryable errors from permanent ones."""
@@ -17,15 +19,20 @@ class APIError(Exception):
         status_code: int | None = None,
         *,
         response: httpx.Response | None = None,
+        original_error: BaseException | None = None,
     ) -> None:
         """Base class for API failures, distinguishing retryable errors from permanent ones."""
-        self.url: str = url
-        """The URL of the API endpoint."""
+        self.url: str = redact_url(url)
+        """The redacted URL of the API endpoint."""
         self.status_code: int | None = status_code
         """The HTTP status code of the API response, if available."""
         self.response: httpx.Response | None = response
         """The failed HTTP response to determine the cause of the error, if available."""
-        message = f"{url} (HTTP {status_code})" if status_code else url
+        self.original_error: BaseException | None = original_error
+        """Original failure for explicit debugging; may contain sensitive data."""
+        message = (
+            f"{self.url} (HTTP {status_code})" if status_code is not None else self.url
+        )
         super().__init__(message)
 
 
@@ -48,4 +55,5 @@ class UnknownOutcomeError(APIError):
 class ResponseParseError(PermanentAPIError):
     """The server gave a successful response, but the body couldn't be used for example,
     malformed JSON or XML, or an HTML page instead of data, an unsupported encoding, or (with
-    `decode_errors="strict"`) invalid UTF-8. `response` holds the raw response, and the original exception is chained."""
+    `decode_errors="strict"`) invalid UTF-8. `response` holds the raw response, and
+    `original_error` holds the original parsing failure when available."""

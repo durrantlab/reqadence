@@ -8,10 +8,12 @@
 import contextvars
 import json
 import xml.etree.ElementTree as ET
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal, cast
+
+import httpx
 
 type JSONValue = (
     str | int | float | bool | None | dict[str, JSONValue] | list[JSONValue]
@@ -124,8 +126,9 @@ def read_body(
 class Expectation:
     """Configuration for what the current call expects to parse, used by BaseAPI and CachePolicy."""
 
-    kind: BodyKind
+    kind: BodyKind | None
     decode_errors: DecodeErrors
+    response_check: Callable[[httpx.Response], bool] | None = None
 
     def accepts(self, content_type: str, body: bytes) -> bool:
         """Whether the current call will be able to use a body of the given content type and bytes.
@@ -135,11 +138,22 @@ class Expectation:
         Returns:
             True if the caller will be able to use this body.
         """
+        if self.kind is None:
+            return True
         try:
             _ = read_body(self.kind, content_type, body, self.decode_errors)
         except UnusableBodyError:
             return False
         return True
+
+    def accepts_response(self, response: httpx.Response) -> bool:
+        """Check a decoded response using the endpoint parser when provided."""
+        if self.response_check is not None:
+            return self.response_check(response)
+        return self.accepts(
+            cast(str, response.headers.get("content-type", "")),
+            response.content,
+        )
 
 
 _EXPECTED: contextvars.ContextVar[Expectation | None] = contextvars.ContextVar(
@@ -149,12 +163,15 @@ _EXPECTED: contextvars.ContextVar[Expectation | None] = contextvars.ContextVar(
 
 @contextmanager
 def expecting(
-    kind: BodyKind, decode_errors: DecodeErrors
+    kind: BodyKind | None,
+    decode_errors: DecodeErrors,
+    *,
+    response_check: Callable[[httpx.Response], bool] | None = None,
 ) -> Generator[None, None, None]:
     """Indicate for the duration of the block, what the current call will parse. This value is per call so concurrent calls
     (e.g. under asyncio.gather) each see only their own.
     """
-    token = _EXPECTED.set(Expectation(kind, decode_errors))
+    token = _EXPECTED.set(Expectation(kind, decode_errors, response_check))
     try:
         yield
 

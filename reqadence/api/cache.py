@@ -71,24 +71,26 @@ class _MarkUnusable(httpx.AsyncBaseTransport):
         expected = parsing.current_expectation()
         if expected is None:
             return response
-        if not 200 <= response.status_code < 300 or response.status_code == 204:
+        if not 200 <= response.status_code < 300 or (
+            response.status_code == 204 and expected.response_check is None
+        ):
             return response
         body = await response.aread()
         headers = httpx.Headers(response.headers)
         for name in _DROPPED_ON_CASHING:
             _ = headers.pop(name, None)
         headers["content-length"] = str(len(body))
-        if not expected.accepts(
-            cast(str, response.headers.get("content-type", "")), body
-        ):
-            headers["cache-control"] = "no-store"
-            headers[_UNUSABLE_HEADER] = "1"
-        return httpx.Response(
+        decoded = httpx.Response(
             response.status_code,
             headers=headers,
             content=body,
+            request=request,
             extensions=response.extensions,
         )
+        if not expected.accepts_response(decoded):
+            decoded.headers["cache-control"] = "no-store"
+            decoded.headers[_UNUSABLE_HEADER] = "1"
+        return decoded
 
     @override
     async def aclose(self) -> None:
@@ -217,19 +219,18 @@ class _AddCredentials(httpx.AsyncBaseTransport):
             Response from the underlying transport.
         """
         url = request.url
-        if (url.scheme, url.host, url.port) == self._origin:
-            with_keys = with_query_credentials(url, self._query_credentials)
-            if with_keys is not url:
-                # A new request, so the one the cache holds keeps its key-less URL.
-                request = httpx.Request(
-                    request.method,
-                    with_keys,
-                    headers=request.headers,
-                    stream=request.stream,
-                    extensions=request.extensions,
-                )
-            request.headers.update(self._credentials)
-        return await self._inner.handle_async_request(request)
+        if (url.scheme, url.host, url.port) != self._origin:
+            return await self._inner.handle_async_request(request)
+        headers = httpx.Headers(request.headers)
+        headers.update(self._credentials)
+        wire_request = httpx.Request(
+            request.method,
+            with_query_credentials(url, self._query_credentials),
+            headers=headers,
+            stream=request.stream,
+            extensions=dict(request.extensions),
+        )
+        return await self._inner.handle_async_request(wire_request)
 
     @override
     async def aclose(self) -> None:
