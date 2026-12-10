@@ -280,6 +280,7 @@ class BaseAPI:
         )
         self._add_hooks()
         self._sleep: Callable[[float], Awaitable[None]] = sleep
+        self._cooldown_until: float = 0.0
 
     def _add_hooks(self) -> None:
         """Install Reqadence hooks while preserving custom client hooks.
@@ -390,8 +391,33 @@ class BaseAPI:
             return _Action.FAIL
         return _Action.RETURN
 
+    async def _wait_for_cooldown(self) -> None:
+        """Wait until any unseen shared Retry-After cooldown has elapsed, with jitter.
+
+        Only loops if another concurrent request extends the cooldown while
+        this coroutine is sleeping, avoiding spin-loops with injected sleep functions.
+        """
+        state = _call_context.current_call()
+        loop = asyncio.get_running_loop()
+        while True:
+            target = self._cooldown_until
+            if state is not None and target <= state.cooldown_seen:
+                return
+            remaining = target - loop.time()
+            if state is not None:
+                state.cooldown_seen = target
+            if remaining <= 0.0:
+                return
+            jitter = self.config.retry_policy.random_gen.uniform(
+                0.0, min(1.0, remaining * 0.1)
+            )
+            await self._sleep(remaining + jitter)
+
     def _retry_delay(self, resp: httpx.Response | None, attempt: int) -> float | None:
         """Use the Retry-After header if present and usable, otherwise the backoff delay.
+
+        When a valid Retry-After header is received, advances the shared client
+        cooldown and adds small jitter to avoid synchronized retry bursts.
 
         Args:
             resp: The HTTP response that triggered the retry.
@@ -407,9 +433,19 @@ class BaseAPI:
         if retry_after is not None:
             seconds = parse_retry_after(retry_after)
             if seconds is not None:
-                if seconds > self.config.retry_policy.max_backoff:
+                max_backoff = self.config.retry_policy.max_backoff
+                if seconds > max_backoff:
                     return None
-                return seconds
+                until = asyncio.get_running_loop().time() + seconds
+                if until > self._cooldown_until:
+                    self._cooldown_until = until
+                state = _call_context.current_call()
+                if state is not None:
+                    state.cooldown_seen = self._cooldown_until
+                jitter = self.config.retry_policy.random_gen.uniform(
+                    0.0, min(1.0, seconds * 0.1)
+                )
+                return min(max_backoff, seconds + jitter)
             logger.warning(
                 "Invalid Retry-After header value. Falling back to backoff delay.",
             )
@@ -453,7 +489,9 @@ class BaseAPI:
             idempotent = method.upper() in _IDEMPOTENT_METHODS
         with _call_context.deadline(self.config.total_timeout) as when:
             try:
-                with _call_context.calling(self.rate_limiter):
+                with _call_context.calling(
+                    self.rate_limiter, wait_cooldown=self._wait_for_cooldown
+                ):
                     async with asyncio.timeout_at(when):
                         return await self._send_with_retries(
                             method, url, params, json, idempotent

@@ -228,7 +228,7 @@ async def test_get_success_after_optional_retry(
 async def test_retry_after_drives_delay(
     header_kind, sleep_recorder, mock_origin, retrying_api
 ):
-    """Honor numeric and HTTP-date Retry-After headers."""
+    """Honor numeric and HTTP-date Retry-After headers (with jitter)."""
     value = (
         "0"
         if header_kind == "seconds"
@@ -244,7 +244,7 @@ async def test_retry_after_drives_delay(
     if header_kind == "seconds":
         assert sleep_recorder.calls == [0.0]
     else:
-        assert 5 < sleep_recorder.calls[0] <= 10
+        assert 5 < sleep_recorder.calls[0] <= 11.0
 
 
 @pytest.mark.parametrize(
@@ -415,7 +415,7 @@ async def test_private_headers_stay_on_origin(
 @pytest.mark.parametrize(
     "value, attempt, expected",
     [
-        ("2.5", 1, 2.5),
+        ("2.5", 1, "jittered_2.5"),
         ("inf", 1, "backoff"),
         ("nan", 1, "backoff"),
         ("-5", 1, "backoff"),
@@ -427,7 +427,7 @@ async def test_private_headers_stay_on_origin(
     ],
 )
 async def test_retry_delay_policy(value, attempt, expected, make_api):
-    """Test that retry delays honor valid Retry-After values and backoff limits."""
+    """Test that retry delays honor valid Retry-After values, jitter, and backoff limits."""
     mirror = RetryPolicy(random_gen=random.Random(42))
     cfg = ClientConfig(
         retry_policy=RetryPolicy(random_gen=random.Random(42), max_backoff=30.0)
@@ -439,6 +439,8 @@ async def test_retry_delay_policy(value, attempt, expected, make_api):
         delay = api._retry_delay(response, attempt=attempt)
     if expected == "backoff":
         expected = mirror.backoff_delay(attempt)
+    elif expected == "jittered_2.5":
+        expected = 2.5 + mirror.random_gen.uniform(0.0, min(1.0, 2.5 * 0.1))
     assert delay == expected
 
 
