@@ -5,12 +5,14 @@
 
 """HTTP response caching policies and transports."""
 
+import asyncio
 import contextvars
 import hashlib
 import json
 import os
 import sqlite3
 import threading
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -245,54 +247,82 @@ class CacheStorageError(httpx.TransportError):
     """
 
 
-_SHARED_STORAGES: dict[tuple[str, int | None], "_SharedSqliteStorage"] = {}
-"""Storage registry keyed by absolute database path and TTL."""
+_SHARED_STORAGES: dict[str, "_SharedSqliteStorage"] = {}
+"""Storage registry keyed by absolute database path."""
+
+_CLOSING_TASKS: dict[str, asyncio.Task[None]] = {}
+"""In-flight close tasks keyed by absolute database path."""
 
 _SHARED_STORAGES_LOCK = threading.Lock()
-"""Lock protecting the shared storage registry."""
+"""Lock protecting the shared storage and closing-task registries."""
 
 
 class _SharedSqliteStorage(AsyncSqliteStorage):
-    """Share one SQLite connection per cache path and TTL within a process.
+    """Share one SQLite connection per cache path within a process.
 
-    Avoids concurrent connection locks; closes when the last client releases it.
+    Avoids concurrent connection locks, rejects conflicting TTLs on the same
+    active database file, and awaits any in-flight close before reopening.
     """
 
     def __init__(
-        self, database_path: str, default_ttl: int | None, key: tuple[str, int | None]
+        self,
+        database_path: str,
+        default_ttl: int | None,
+        key: str,
+        pending_close: asyncio.Task[None] | None = None,
     ) -> None:
         """Initialize shared storage. Prefer `for_file()`.
 
         Args:
             database_path: SQLite database path.
             default_ttl: Default TTL in seconds.
-            key: Registry key (absolute path, TTL).
+            key: Registry key (absolute path).
+            pending_close: Previous storage's close task to await before I/O.
         """
         super().__init__(database_path=database_path, default_ttl=default_ttl)
-        self._reqadence_key: tuple[str, int | None] = key
+        self._reqadence_key: str = key
+        self._reqadence_ttl: int | None = default_ttl
         self._reqadence_users: int = 0
+        self._pending_close: asyncio.Task[None] | None = pending_close
 
     @classmethod
     def for_file(
         cls, database_path: str, default_ttl: int | None
     ) -> "_SharedSqliteStorage":
-        """Get or create shared storage.
+        """Get or create shared storage for a database path.
 
         Args:
             database_path: SQLite database path.
             default_ttl: Default TTL in seconds.
 
         Returns:
-            Shared storage for the path and TTL.
+            Shared storage for the path.
+
+        Raises:
+            ValueError: If an active storage for the same path uses a different TTL.
         """
-        key = (os.path.abspath(database_path), default_ttl)
+        key = os.path.abspath(database_path)
         with _SHARED_STORAGES_LOCK:
             storage = _SHARED_STORAGES.get(key)
-            if storage is None:
-                storage = cls(database_path, default_ttl, key)
+            if storage is not None:
+                if storage._reqadence_ttl != default_ttl:
+                    raise ValueError(
+                        f"Cache database {key!r} is already open with default_ttl={storage._reqadence_ttl!r}, cannot reopen with default_ttl={default_ttl!r}."
+                    )
+            else:
+                pending = _CLOSING_TASKS.get(key)
+                storage = cls(database_path, default_ttl, key, pending_close=pending)
                 _SHARED_STORAGES[key] = storage
             storage._reqadence_users += 1
         return storage
+
+    async def _await_pending_close(self) -> None:
+        """Wait for any previous connection on this path to finish closing."""
+        task = self._pending_close
+        if task is not None:
+            self._pending_close = None
+            if not task.done():
+                await asyncio.shield(task)
 
     @override
     async def get_entries(self, *args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportAny, reportExplicitAny]
@@ -305,6 +335,7 @@ class _SharedSqliteStorage(AsyncSqliteStorage):
         Returns:
             Stored entries, excluding stale entries during refresh.
         """
+        await self._await_pending_close()
         entries = await super().get_entries(*args, **kwargs)  # pyright: ignore[reportAny]
         cutoff = _call_context.cache_refresh_cutoff()
         if cutoff is None:
@@ -320,22 +351,33 @@ class _SharedSqliteStorage(AsyncSqliteStorage):
     @override
     async def close(self) -> None:
         """Release a client reference; close storage when none remain."""
+        close_task: asyncio.Task[None] | None = None
         with _SHARED_STORAGES_LOCK:
             if self._reqadence_users == 0:  # already closed
                 return
             self._reqadence_users -= 1
-            last = self._reqadence_users == 0
-            if last:
-                del _SHARED_STORAGES[self._reqadence_key]
-        if last:
-            await super().close()
+            if self._reqadence_users == 0:
+                _ = _SHARED_STORAGES.pop(self._reqadence_key, None)
+                close_task = asyncio.create_task(super().close())
+                _CLOSING_TASKS[self._reqadence_key] = close_task
+
+                def _clear_closing(t: asyncio.Task[None]) -> None:
+                    with _SHARED_STORAGES_LOCK:
+                        if _CLOSING_TASKS.get(self._reqadence_key) is t:
+                            del _CLOSING_TASKS[self._reqadence_key]
+
+                close_task.add_done_callback(_clear_closing)
+        if close_task is not None:
+            await close_task
 
 
 class _CacheFront(httpx.AsyncBaseTransport):
-    """Mark cached responses and translate SQLite failures into CacheStorageError.
+    """Mark cached responses, consolidate concurrent GET misses, and translate SQLite failures.
 
     Record cache timestamps when available. A cache flag, no network response,
-    or a 304 revalidation identifies a cached body.
+    or a 304 revalidation identifies a cached body. Concurrent identical GET
+    requests share a per-URL lock so only the first request hits the network
+    on a cold cache and subsequent waiters read from SQLite.
     """
 
     def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
@@ -345,11 +387,12 @@ class _CacheFront(httpx.AsyncBaseTransport):
             inner: Hishel cache transport.
         """
         self._inner: httpx.AsyncBaseTransport = inner
+        self._inflight: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
 
-    @override
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        """Forward requests and mark cached responses.
-
+    async def _send(self, request: httpx.Request) -> httpx.Response:
+        """Forward a single request to the cache transport and attach metadata.
         Args:
             request: Outgoing request.
 
@@ -383,6 +426,37 @@ class _CacheFront(httpx.AsyncBaseTransport):
             cast(httpx.AsyncByteStream, response.stream), request
         )
         return response
+
+    @override
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        """Forward requests, coalescing concurrent GETs, and mark cached responses.
+
+        Args:
+            request: Outgoing request.
+
+        Returns:
+            Response with cache metadata and a wrapped body stream.
+
+        Raises:
+            CacheStorageError: If cache storage fails.
+        """
+        if (
+            request.method.upper() != "GET"
+            or _call_context.cache_refresh_cutoff() is not None
+        ):
+            return await self._send(request)
+
+        key = (str(request.url), cast(str, request.headers.get("accept", "")))
+        lock = self._inflight.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._inflight[key] = lock
+
+        async with lock:
+            response = await self._send(request)
+            # Ensure the response body is read and committed to SQLite before releasing the lock
+            _ = await response.aread()
+            return response
 
     @override
     async def aclose(self) -> None:
