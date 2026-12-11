@@ -44,8 +44,10 @@ class UnusableBodyError(Exception):
 
 def is_html(content_type: str) -> bool:
     """Checks if the content type is an HTML page.
+
     Args:
         content_type: The value of the Content-Type header.
+
     Returns:
         True if the content type is an HTML page, which is never API data.
     """
@@ -54,8 +56,10 @@ def is_html(content_type: str) -> bool:
 
 def _is_html_element(root: ET.Element) -> bool:
     """Checks if a parsed XML document is an HTML page.
+
     Args:
         root: The root element of the parsed document.
+
     Returns:
         True if the root element is <html>, plain or in the XHTML namespace.
     """
@@ -66,6 +70,7 @@ def parse_body(
     kind: BodyKind, body: bytes, decode_errors: DecodeErrors
 ) -> tuple[ParsedBody, bool]:
     """Parse a body as JSON or XML, optionally repairing invalid UTF-8.
+
     Args:
         kind: The expected body kind, either "json" or "xml".
         body: The raw bytes of the body to parse.
@@ -103,14 +108,17 @@ def read_body(
     kind: BodyKind, content_type: str, body: bytes, decode_errors: DecodeErrors
 ) -> tuple[ParsedBody, bool]:
     """Parse a body as JSON or XML, ensuring it is not an HTML page.
+
     Args:
         kind: The expected body kind, either "json" or "xml".
         content_type: The value of the Content-Type header.
         body: The raw bytes of the body to parse.
         decode_errors: How to handle invalid UTF-8 bytes, either "strict" or "replace".
+
     Returns:
         (parsed, repaired). repaired is True when invalid UTF-8 bytes were
             replaced with U+FFFD, which only happens with decode_errors="replace".
+
     Raises:
         UnusableBodyError: If the body isn't valid JSON or XML, is an HTML page, or contains invalid UTF-8 with decode_errors="strict".
     """
@@ -132,9 +140,11 @@ class Expectation:
 
     def accepts(self, content_type: str, body: bytes) -> bool:
         """Whether the current call will be able to use a body of the given content type and bytes.
+
         Args:
             content_type: The value of the Content-Type header.
             body: The raw bytes of the body to parse.
+
         Returns:
             True if the caller will be able to use this body.
         """

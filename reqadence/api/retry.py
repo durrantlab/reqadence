@@ -96,7 +96,7 @@ class RetryPolicy:
         Args:
             attempt: Current retry attempt number (1-based).
 
-        Return:
+        Returns:
             The capped exponential time in seconds for the given attempt.
         """
         if self.initial_backoff == 0.0:

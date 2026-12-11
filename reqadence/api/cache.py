@@ -510,6 +510,7 @@ class _CacheFront(httpx.AsyncBaseTransport):
 
     async def _send(self, request: httpx.Request) -> httpx.Response:
         """Forward a single request to the cache transport and attach metadata.
+
         Args:
             request: Outgoing request.
 

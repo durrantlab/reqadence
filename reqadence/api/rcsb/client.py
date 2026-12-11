@@ -396,6 +396,7 @@ class RCSBClient(BaseAPI):
 
         Args:
             chemcomp: The parsed chemical component record from the API.
+
         Returns:
             A dictionary with `smiles`, `stereo_smiles`, and `inchikey`
         """

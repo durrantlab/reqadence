@@ -92,6 +92,7 @@ def deadline(total_timeout: float | None) -> Generator[float | None, None, None]
 
     Args:
         total_timeout: Seconds the logical call may take, or None for no limit.
+
     Yields:
         The deadline in event-loop time (for `asyncio.timeout_at`), or None.
     """
@@ -139,8 +140,10 @@ such a client takes the rate-limit token and adds the query credentials itself."
 
 def mark_cache_client(client: httpx.AsyncClient) -> httpx.AsyncClient:
     """Record that a reqadence cache factory built the client.
+
     Args:
         client: The client a cache factory built.
+
     Returns:
         The same client.
     """
@@ -151,6 +154,7 @@ def mark_cache_client(client: httpx.AsyncClient) -> httpx.AsyncClient:
 def is_cache_client(client: httpx.AsyncClient) -> bool:
     """Whether a reqadence cache factory built the client, indicating that BaseAPI can't add
     rate limit or query credential hooks to it preventing duplicate rate limiting and credentials leakage.
+
     Args:
         client: The client a client_factory returned.
     """
@@ -162,6 +166,7 @@ def refreshing_cache(stale_before: float | None) -> Generator[None, None, None]:
     """For the duration of the block, treat cached entries stored at or before a
     cutoff as gone: the cache drops them, fetches again, and stores the new response
     if it may. Entries stored after the cutoff are kept, and the cache may serve them without a network request.
+
     Args:
         stale_before: When the bad entry was stored (see `cached_at`), or None to use
             the time the refresh begins.

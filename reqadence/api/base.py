@@ -85,8 +85,10 @@ kept out of the cache, and part of the cache file's partition key."""
 
 def private_header_names(names: Iterable[str]) -> frozenset[str]:
     """Separate the private headers from the public ones, for use in _drop_credentials.
+
     Args:
         names: Header names to filter.
+
     Returns:
         Lower-case names of headers that are not in PUBLIC_HEADERS.
     """
@@ -95,9 +97,11 @@ def private_header_names(names: Iterable[str]) -> frozenset[str]:
 
 def with_query_credentials(url: httpx.URL, credentials: Mapping[str, str]) -> httpx.URL:
     """Add each query credential the URL doesn't already carry.
+
     Args:
         url: The request URL.
         credentials: Query parameter names and their secret values.
+
     Returns:
         The URL with the missing credentials appended, or the same URL.
     """
@@ -114,9 +118,11 @@ def without_query_credentials(
 ) -> httpx.URL:
     """Remove the credentials' exact name=value pairs from the URL, leaving any other
     value of the same name (a different service's own key, say) alone.
+
     Args:
         url: The request URL.
         credentials: Query parameter names and their secret values.
+
     Returns:
         The URL without the credentials, or the same URL.
     """
@@ -349,6 +355,7 @@ class BaseAPI:
 
         Args:
             request: The request to strip credentials from.
+
         Returns:
             None
         """
@@ -370,9 +377,11 @@ class BaseAPI:
     ) -> bool:
         """Whether a failed non-idempotent request may already have been processed,
         because a request of this attempt (e.g. its redirect) got a response.
+
         Args:
             idempotent: Whether the request is idempotent.
             state: The current call state, or None if not in a call context.
+
         Returns:
                 True if the request may have been processed, False otherwise.
         """
@@ -380,8 +389,10 @@ class BaseAPI:
 
     def _classify(self, resp: httpx.Response) -> _Action:
         """Classify the action to take based on the HTTP status code.
+
         Args:
             resp: The HTTP response to classify.
+
         Returns:
             The action to take.
         """
@@ -682,13 +693,16 @@ class BaseAPI:
 
         If the body is unusable and came from the outdated cache, the cached entry is dropped and the request is sent
         once more; a usable fresh response replaces the entry in the cache.
+
         Args:
             kind: "json" or "xml", the expected response format.
             url: Full request URL.
             params: Query-string parameters.
+
         Returns:
             The parsed response body. None means the body was JSON `null`, or the
                 server answered 204 No Content.
+
         Raises:
                 ResponseParseError: Invalid JSON, XML, HTML response, or
                     invalid UTF-8 in strict mode.
@@ -810,9 +824,11 @@ class BaseAPI:
         self, url: str, params: QueryParams | None = None
     ) -> ET.Element | None:
         """GET and parse XML.
+
         Args:
             url: Full request URL.
             params: Query-string parameters.
+
         Returns:
             The root element of the parsed XML tree, or None if the server
                 answered 204 No Content.
