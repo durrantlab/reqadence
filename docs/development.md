@@ -10,7 +10,7 @@ This comprehensive guide provides detailed instructions to help maintainers effe
     Begin by obtaining a local copy of the `reqadence` codebase:
 
     ```bash
-    git clone git@GitHub.com:Durrant lab/reqadence.git
+    git clone https://github.com/durrantlab/reqadence.git
     cd reqadence
     ```
 2.  **Install dependencies:**
@@ -42,22 +42,34 @@ This command sequentially runs `black` for Python formatting, `isort` for managi
 
 ## Documentation
 
-`reqadence`'s documentation is built using MkDocs, allowing easy creation and maintenance of high-quality documentation.
+`reqadence`'s documentation is built with [Zensical](https://zensical.org/) and `mkdocstrings`.
 To locally preview documentation changes, serve the documentation by running:
 
 ```bash
-pixi run -e docs serve-docs
+pixi run -e docs serve
 ```
 
-After execution, open your web browser and visit [`http://127.0.0.1:8000/`](http://127.0.0.1:8000/) to review changes in real-time.
+To run a strict production build into `public/`:
+
+```bash
+pixi run -e docs docs
+```
+
+After starting the dev server, open your web browser and visit [`http://127.0.0.1:8000/`](http://127.0.0.1:8000/) to review changes in real-time.
 
 ## Testing
 
 Writing and maintaining tests is essential for ensuring code correctness, reliability, and stability.
-Execute `reqadence`'s tests with:
+Execute `reqadence`'s offline unit tests with:
 
 ```bash
 pixi run -e dev tests
+```
+
+To run live integration tests against the RCSB API:
+
+```bash
+pixi run -e dev tests-live
 ```
 
 Additionally, you can evaluate test coverage to identify untested areas and improve overall reliability by running:
