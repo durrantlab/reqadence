@@ -8019,7 +8019,7 @@ packages:
   - hishel>=1.4,<2.0
   - loguru>=0.7.3,<1.0.0
   - pydantic>=2.13,<3.0
-  - anysqlite>=0.0.5,<0.0.6
+  - anysqlite>=0.0.5,<1.0
   requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/32/42/097a9eee92b2b96979823ae55b2b42fba590f79f979a0b24138db628fac4/material_plausible_plugin-0.3.0-py3-none-any.whl
   name: material-plausible-plugin

@@ -42,6 +42,7 @@ pytest-asyncio = ">=1.4.0,<2"
 format = "ruff check --select I --fix --config .ruff.toml && ruff format --config .ruff.toml ./"
 typecheck = "basedpyright reqadence"
 tests = "PYTHONPATH=. pytest -c .pytest.ini --cov=reqadence --cov-report=xml --junit-xml=report.xml --failed-first"
+tests-live = "PYTHONPATH=. pytest -c .pytest.ini -m live"
 coverage = { cmd = ["coverage", "report"] }
 cleanup-build = { cmd = ["rm", "-rf", "./build"] }
 build = { cmd = ["python3", "-m", "build"], depends-on = ["cleanup-build"]}
