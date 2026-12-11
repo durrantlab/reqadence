@@ -858,3 +858,103 @@ async def test_credential_transport_preserves_original_request(query_credentials
     assert dict(seen[0].url.params) == query_credentials
     assert "x-api-key" not in original.headers
     assert not original.url.query
+
+
+async def test_unclosed_client_gc(tmp_path, mock_origin, make_api):
+    """Test that garbage-collecting an unclosed cached client frees the DB slot for a new TTL."""
+    import gc
+
+    db_path = str(tmp_path / "gc.db")
+    origin = mock_origin.counting()
+    factory_60 = AlwaysCachePolicy(
+        database_path=db_path, default_ttl=60
+    ).build_client_factory(next_transport=httpx.MockTransport(origin))
+    leaked = make_api(client_factory=factory_60)
+    assert await leaked._get_json("item") == {"call": 1}
+
+    del leaked
+    with pytest.warns(ResourceWarning, match="Unclosed cached client"):
+        gc.collect()
+
+    factory_120 = AlwaysCachePolicy(
+        database_path=db_path, default_ttl=120
+    ).build_client_factory(next_transport=httpx.MockTransport(origin))
+    async with make_api(client_factory=factory_120) as api:
+        assert await api._get_json("item") == {"call": 1}
+
+
+async def test_cross_behaviors(tmp_path, mock_origin, make_api):
+    """Test that awaiting a pending close started on another event loop uses thread-safe waiting."""
+    import threading
+
+    from reqadence.api.cache import _CLOSING_TASKS, _ClosingState
+
+    db_path = str(tmp_path / "cross_loop.db")
+    key = str((tmp_path / "cross_loop.db").resolve())
+    gate = threading.Event()
+    registered = threading.Event()
+
+    def run_other_loop() -> None:
+        async def fake_close() -> None:
+            await asyncio.to_thread(gate.wait)
+
+        async def main() -> None:
+            task = asyncio.create_task(fake_close())
+            done = threading.Event()
+            _CLOSING_TASKS[key] = _ClosingState(task=task, done=done)
+            registered.set()
+            try:
+                await task
+            finally:
+                done.set()
+                _CLOSING_TASKS.pop(key, None)
+
+        asyncio.run(main())
+
+    thread = threading.Thread(target=run_other_loop)
+    thread.start()
+    try:
+        assert registered.wait(timeout=5)
+        origin = mock_origin.counting()
+        factory = AlwaysCachePolicy(database_path=db_path).build_client_factory(
+            next_transport=httpx.MockTransport(origin)
+        )
+        async with make_api(client_factory=factory) as api:
+            call = asyncio.create_task(api._get_json("item"))
+            await asyncio.sleep(0.05)
+            assert not call.done()
+            gate.set()
+            assert await call == {"call": 1}
+    finally:
+        gate.set()
+        thread.join(timeout=5)
+
+
+async def test_shared_next_transport_closure(tmp_path, mock_origin, make_api):
+    """Test that sharing a single next_transport instance across factory clients keeps it open until the last client closes."""
+
+    class _TrackingTransport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.closed = False
+            self.calls = 0
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            assert not self.closed
+            self.calls += 1
+            return httpx.Response(200, json={"call": self.calls})
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    transport = _TrackingTransport()
+    factory = AlwaysCachePolicy(
+        database_path=str(tmp_path / "shared_t.db")
+    ).build_client_factory(next_transport=transport)
+    c1 = make_api(client_factory=factory)
+    c2 = make_api(client_factory=factory)
+    assert await c1._get_json("a") == {"call": 1}
+    await c1.aclose()
+    assert not transport.closed
+    assert await c2._get_json("b") == {"call": 2}
+    await c2.aclose()
+    assert transport.closed

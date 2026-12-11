@@ -437,8 +437,7 @@ class BaseAPI:
                 if seconds > max_backoff:
                     return None
                 until = asyncio.get_running_loop().time() + seconds
-                if until > self._cooldown_until:
-                    self._cooldown_until = until
+                self._cooldown_until = max(self._cooldown_until, until)
                 state = _call_context.current_call()
                 if state is not None:
                     state.cooldown_seen = self._cooldown_until
@@ -458,6 +457,7 @@ class BaseAPI:
         params: QueryParams | None = None,
         json: JSONValue | None = None,
         *,
+        headers: Mapping[str, str] | None = None,
         idempotent: bool | None = None,
     ) -> httpx.Response:
         """Make an HTTP request with automatic retries on transient errors and rate
@@ -468,6 +468,7 @@ class BaseAPI:
             url: Full request URL.
             params: Query-string parameters.
             json: JSON body (for POST/PUT).
+            headers: Optional per-request headers merged over client defaults.
             idempotent: Whether the request would be resend after a TransientAPIError. Defaults to True for GET,
                 HEAD, OPTIONS, PUT, DELETE and TRACE, and False otherwise. A
                 non-idempotent request is never resent once any request of the
@@ -494,7 +495,7 @@ class BaseAPI:
                 ):
                     async with asyncio.timeout_at(when):
                         return await self._send_with_retries(
-                            method, url, params, json, idempotent
+                            method, url, params, json, idempotent, headers=headers
                         )
             except TimeoutError as exc:
                 logger.error(
@@ -514,6 +515,8 @@ class BaseAPI:
         params: QueryParams | None,
         json: JSONValue | None,
         idempotent: bool,
+        *,
+        headers: Mapping[str, str] | None = None,
     ) -> httpx.Response:
         """Run the attempts for `_request` (see there for arguments and errors)."""
         last_exception: Exception | None = None
@@ -529,6 +532,7 @@ class BaseAPI:
                     url,
                     params=params,
                     json=json,
+                    headers=headers,
                 )
             except httpx.InvalidURL as exc:
                 logger.error(
@@ -642,9 +646,15 @@ class BaseAPI:
             original_error=last_exception,
         ) from None
 
-    async def _get(self, url: str, params: QueryParams | None = None) -> httpx.Response:
+    async def _get(
+        self,
+        url: str,
+        params: QueryParams | None = None,
+        *,
+        headers: Mapping[str, str] | None = None,
+    ) -> httpx.Response:
         """Shorthand for a GET request."""
-        return await self._request("GET", url, params=params)
+        return await self._request("GET", url, params=params, headers=headers)
 
     async def _post(
         self,
@@ -652,6 +662,7 @@ class BaseAPI:
         json: JSONValue | None = None,
         params: QueryParams | None = None,
         *,
+        headers: Mapping[str, str] | None = None,
         idempotent: bool = False,
     ) -> httpx.Response:
         """Shorthand for a POST request."""
@@ -660,6 +671,7 @@ class BaseAPI:
             url,
             json=json,
             params=params,
+            headers=headers,
             idempotent=idempotent,
         )
 
@@ -695,6 +707,7 @@ class BaseAPI:
         url: str,
         params: QueryParams | None = None,
         *,
+        headers: Mapping[str, str] | None = None,
         kind: parsing.BodyKind | None,
         parse: Callable[[httpx.Response], T],
         invalid_errors: tuple[type[Exception], ...] = (ResponseParseError,),
@@ -720,7 +733,7 @@ class BaseAPI:
                 self.config.decode_errors,
                 response_check=accepts if validate_cache else None,
             ):
-                resp = await self._get(url, params=params)
+                resp = await self._get(url, params=params, headers=headers)
             try:
                 return parse(resp)
             except invalid_errors:
@@ -738,7 +751,7 @@ class BaseAPI:
                 ),
                 _call_context.refreshing_cache(_call_context.cached_at(resp)),
             ):
-                resp = await self._get(url, params=params)
+                resp = await self._get(url, params=params, headers=headers)
             return parse(resp)
 
     def _parse_response(

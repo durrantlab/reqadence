@@ -12,11 +12,12 @@ import json
 import os
 import sqlite3
 import threading
+import warnings
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, cast, override
+from typing import Any, Self, cast, override
 
 import httpx
 from hishel import (
@@ -37,7 +38,7 @@ from reqadence.api.base import private_header_names, with_query_credentials
 _UNUSABLE_HEADER = "x-reqadence-unusable"
 """Marker for responses with unusable bodies."""
 
-_DROPPED_ON_CASHING: tuple[str, ...] = (
+_DROPPED_ON_CACHING: tuple[str, ...] = (
     "content-encoding",
     "transfer-encoding",
     "content-md5",
@@ -79,7 +80,7 @@ class _MarkUnusable(httpx.AsyncBaseTransport):
             return response
         body = await response.aread()
         headers = httpx.Headers(response.headers)
-        for name in _DROPPED_ON_CASHING:
+        for name in _DROPPED_ON_CACHING:
             _ = headers.pop(name, None)
         headers["content-length"] = str(len(body))
         decoded = httpx.Response(
@@ -247,14 +248,83 @@ class CacheStorageError(httpx.TransportError):
     """
 
 
-_SHARED_STORAGES: dict[str, "_SharedSqliteStorage"] = {}
+@dataclass(slots=True)
+class _ClosingState:
+    """Track an in-flight storage close across event loops."""
+
+    task: asyncio.Task[None]
+    done: threading.Event
+
+
+_SHARED_STORAGES: weakref.WeakValueDictionary[str, "_SharedSqliteStorage"] = (
+    weakref.WeakValueDictionary()
+)
 """Storage registry keyed by absolute database path."""
 
-_CLOSING_TASKS: dict[str, asyncio.Task[None]] = {}
-"""In-flight close tasks keyed by absolute database path."""
+_CLOSING_TASKS: dict[str, _ClosingState] = {}
+"""In-flight close states keyed by absolute database path."""
 
 _SHARED_STORAGES_LOCK = threading.Lock()
 """Lock protecting the shared storage and closing-task registries."""
+
+
+class _SharedTransport(httpx.AsyncBaseTransport):
+    """Reference-counted wrapper around a caller-supplied transport shared by a factory."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner: httpx.AsyncBaseTransport = inner
+        self._lock: threading.Lock = threading.Lock()
+        self._users: int = 0
+
+    def acquire(self) -> "_SharedTransportLease":
+        """Acquire a per-client lease on the shared transport."""
+        with self._lock:
+            self._users += 1
+        return _SharedTransportLease(self)
+
+    async def release(self) -> None:
+        """Release a client lease and close the inner transport when none remain."""
+        should_close = False
+        with self._lock:
+            if self._users <= 0:
+                return
+            self._users -= 1
+            should_close = self._users == 0
+        if should_close:
+            await self._inner.aclose()
+
+    def release_abandoned(self) -> None:
+        """Release a lease from a garbage-collected unclosed client."""
+        with self._lock:
+            if self._users > 0:
+                self._users -= 1
+
+    @override
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._inner.handle_async_request(request)
+
+
+class _SharedTransportLease(httpx.AsyncBaseTransport):
+    """Per-client lease on a shared upstream transport."""
+
+    def __init__(self, shared: _SharedTransport) -> None:
+        self._shared: _SharedTransport = shared
+        self._closed: bool = False
+        self._finalizer: weakref.finalize[[], Self] = weakref.finalize(
+            self, shared.release_abandoned
+        )
+
+    @override
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._shared.handle_async_request(request)
+
+    @override
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        _ = self._finalizer.detach()
+        await self._shared.release()
 
 
 class _SharedSqliteStorage(AsyncSqliteStorage):
@@ -269,7 +339,7 @@ class _SharedSqliteStorage(AsyncSqliteStorage):
         database_path: str,
         default_ttl: int | None,
         key: str,
-        pending_close: asyncio.Task[None] | None = None,
+        pending_close: _ClosingState | None = None,
     ) -> None:
         """Initialize shared storage. Prefer `for_file()`.
 
@@ -277,13 +347,13 @@ class _SharedSqliteStorage(AsyncSqliteStorage):
             database_path: SQLite database path.
             default_ttl: Default TTL in seconds.
             key: Registry key (absolute path).
-            pending_close: Previous storage's close task to await before I/O.
+            pending_close: Previous storage's close state to await before I/O.
         """
         super().__init__(database_path=database_path, default_ttl=default_ttl)
         self._reqadence_key: str = key
         self._reqadence_ttl: int | None = default_ttl
         self._reqadence_users: int = 0
-        self._pending_close: asyncio.Task[None] | None = pending_close
+        self._pending_close: _ClosingState | None = pending_close
 
     @classmethod
     def for_file(
@@ -304,7 +374,7 @@ class _SharedSqliteStorage(AsyncSqliteStorage):
         key = os.path.abspath(database_path)
         with _SHARED_STORAGES_LOCK:
             storage = _SHARED_STORAGES.get(key)
-            if storage is not None:
+            if storage is not None and storage._reqadence_users > 0:
                 if storage._reqadence_ttl != default_ttl:
                     raise ValueError(
                         f"Cache database {key!r} is already open with default_ttl={storage._reqadence_ttl!r}, cannot reopen with default_ttl={default_ttl!r}."
@@ -316,13 +386,43 @@ class _SharedSqliteStorage(AsyncSqliteStorage):
             storage._reqadence_users += 1
         return storage
 
+    def release_abandoned(self) -> None:
+        """Release a reference from a garbage-collected unclosed client."""
+        should_warn = False
+        conn_to_close: object = None
+        with _SHARED_STORAGES_LOCK:
+            if self._reqadence_users <= 0:
+                return
+            self._reqadence_users -= 1
+            if self._reqadence_users == 0:
+                if _SHARED_STORAGES.get(self._reqadence_key) is self:
+                    _ = _SHARED_STORAGES.pop(self._reqadence_key, None)
+                conn_to_close = getattr(self, "connection", None)
+                should_warn = True
+        if conn_to_close is not None:
+            raw_conn: object = getattr(conn_to_close, "_real_connection", None)
+            if isinstance(raw_conn, sqlite3.Connection):
+                try:
+                    raw_conn.close()
+                except sqlite3.Error:
+                    pass
+        if should_warn:
+            warnings.warn(
+                f"Unclosed cached client for {self._reqadence_key!r}; use 'async with' or call 'aclose()'.",
+                ResourceWarning,
+                stacklevel=2,
+            )
+
     async def _await_pending_close(self) -> None:
         """Wait for any previous connection on this path to finish closing."""
-        task = self._pending_close
-        if task is not None:
+        closing = self._pending_close
+        if closing is not None:
             self._pending_close = None
-            if not task.done():
-                await asyncio.shield(task)
+            if not closing.done.is_set():
+                if closing.task.get_loop() is asyncio.get_running_loop():
+                    await asyncio.shield(closing.task)
+                else:
+                    _ = await asyncio.to_thread(closing.done.wait)
 
     @override
     async def get_entries(self, *args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportAny, reportExplicitAny]
@@ -357,13 +457,18 @@ class _SharedSqliteStorage(AsyncSqliteStorage):
                 return
             self._reqadence_users -= 1
             if self._reqadence_users == 0:
-                _ = _SHARED_STORAGES.pop(self._reqadence_key, None)
+                if _SHARED_STORAGES.get(self._reqadence_key) is self:
+                    _ = _SHARED_STORAGES.pop(self._reqadence_key, None)
                 close_task = asyncio.create_task(super().close())
-                _CLOSING_TASKS[self._reqadence_key] = close_task
+                done = threading.Event()
+                closing = _ClosingState(task=close_task, done=done)
+                _CLOSING_TASKS[self._reqadence_key] = closing
 
                 def _clear_closing(t: asyncio.Task[None]) -> None:
+                    done.set()
                     with _SHARED_STORAGES_LOCK:
-                        if _CLOSING_TASKS.get(self._reqadence_key) is t:
+                        current = _CLOSING_TASKS.get(self._reqadence_key)
+                        if current is not None and current.task is t:
                             del _CLOSING_TASKS[self._reqadence_key]
 
                 close_task.add_done_callback(_clear_closing)
@@ -380,13 +485,25 @@ class _CacheFront(httpx.AsyncBaseTransport):
     on a cold cache and subsequent waiters read from SQLite.
     """
 
-    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+    def __init__(
+        self,
+        inner: httpx.AsyncBaseTransport,
+        storage: _SharedSqliteStorage | None = None,
+    ) -> None:
         """Wrap the cache transport.
 
         Args:
             inner: Hishel cache transport.
+            storage: Optional shared storage whose reference should be released if
+                this transport is garbage-collected without being closed.
         """
         self._inner: httpx.AsyncBaseTransport = inner
+        self._closed: bool = False
+        self._storage_finalizer: weakref.finalize[[], Self] | None = (
+            weakref.finalize(self, storage.release_abandoned)
+            if storage is not None
+            else None
+        )
         self._inflight: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
@@ -461,6 +578,11 @@ class _CacheFront(httpx.AsyncBaseTransport):
     @override
     async def aclose(self) -> None:
         """Close the cache and underlying transports; release storage."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._storage_finalizer is not None:
+            _ = self._storage_finalizer.detach()
         await self._inner.aclose()
 
 
@@ -531,21 +653,32 @@ class CachePolicy(ABC):
         raise NotImplementedError()
 
     def build_client_factory(
-        self, next_transport: httpx.AsyncBaseTransport | None = None
+        self,
+        next_transport: (
+            httpx.AsyncBaseTransport | Callable[[], httpx.AsyncBaseTransport] | None
+        ) = None,
     ) -> Callable[..., httpx.AsyncClient]:
         """Build a cached HTTPX client factory.
 
         Cache hits do not consume rate-limit capacity.
 
         Args:
-            next_transport: Transport for cache misses. Defaults to
-                `httpx.AsyncHTTPTransport()`.
+            next_transport: Transport or zero-argument transport factory for
+                cache misses. Defaults to creating a fresh
+                `httpx.AsyncHTTPTransport()` per client. When a single transport
+                instance is passed, it is reference-counted across clients built
+                by the factory and closed once the last client closes.
 
         Returns:
             Factory accepting HTTPX client options, except `transport`.
         """
 
         cache_policy = self._build_hishel_policy()
+        shared_upstream = (
+            _SharedTransport(next_transport)
+            if isinstance(next_transport, httpx.AsyncBaseTransport)
+            else None
+        )
 
         def factory(**kwargs: Any) -> httpx.AsyncClient:  # pyright: ignore[reportAny, reportExplicitAny]
             """Create a cached client with origin-scoped credentials.
@@ -559,7 +692,13 @@ class CachePolicy(ABC):
             Raises:
                 ValueError: If private headers or query credentials lack a base URL host.
             """
-            upstream = next_transport or httpx.AsyncHTTPTransport()
+            upstream: httpx.AsyncBaseTransport
+            if shared_upstream is not None:
+                upstream = shared_upstream.acquire()
+            elif callable(next_transport):
+                upstream = next_transport()
+            else:
+                upstream = httpx.AsyncHTTPTransport()
             supplied_hooks = cast(
                 Mapping[str, list[Callable[..., Awaitable[None]]]] | None,
                 kwargs.pop("event_hooks", None),
@@ -612,7 +751,7 @@ class CachePolicy(ABC):
                 storage=storage,
                 policy=cache_policy,
             )
-            transport = _CacheFront(cache_transport)
+            transport = _CacheFront(cache_transport, storage=storage)
 
             client = httpx.AsyncClient(
                 transport=transport,
