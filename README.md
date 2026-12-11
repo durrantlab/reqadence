@@ -84,12 +84,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-`RCSBClient` also supports one-step enriched retrieval (`get_enriched_entry`),
-per-instance ligand validation scores (`ligand_quality` / `Enrichment.LIGAND_QUALITY`),
-structure downloads with PDB-to-mmCIF fallback (`get_structure`), and direct
-chemical descriptor lookups (`get_ligand_smiles`, `get_ligand_inchikey`).`RCSBClient` can also enrich entries with ligand and mutation data through
-(`get_enriched_entry`), download structure files (`get_structure`), and resolve
-ligand SMILES (`get_ligand_smiles`). See the docstrings for the full API.
+`RCSBClient` also supports one-step enrichment (`get_enriched_entry`), ligand validation scores (`ligand_quality`), structure downloads (`get_structure`), and SMILES/InChIKey lookups (`get_ligand_smiles`, `get_ligand_inchikey`). See the docstrings for the full API.
 
 ### Building your own API client
 
