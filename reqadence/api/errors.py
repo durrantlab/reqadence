@@ -37,7 +37,7 @@ class APIError(Exception):
 
 
 class PermanentAPIError(APIError):
-    """Non-retryable status: a code not in the [`retry policy's`][api.retry.RetryPolicy.retryable_status_codes] set of status codes."""
+    """Non-retryable status: a code not in the [`retry policy's`][reqadence.api.retry.RetryPolicy.retryable_status_codes] set of status codes."""
 
 
 class TransientAPIError(APIError):
