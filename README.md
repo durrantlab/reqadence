@@ -75,7 +75,9 @@ async def main() -> None:
             entry,
             fields=Enrichment.LIGAND_CHEMISTRY | Enrichment.BINDING_AFFINITIES,
         )
-        print(entry.ligand_smiles)  # {"M3A": {"smiles": ..., "stereo_smiles": ..., "inchikey": ...}}
+        print(
+            entry.ligand_smiles
+        )  # {"M3A": {"smiles": ..., "stereo_smiles": ..., "inchikey": ...}}
         print(entry.binding_affinities)  # {"1": [BindingAffinity(comp_id='M3A', ...)]}
 
 
@@ -111,8 +113,6 @@ class MyServiceClient(BaseAPI):
 `RCSBClient` can also enrich entries with ligand and mutation data through
 (`get_enriched_entry`), download structure files (`get_structure`), and resolve
 ligand SMILES (`get_ligand_smiles`). See the docstrings for the full API.
-
-To build a client for another service, subclass `BaseAPI` the same way as [`RCSBClient`](https://github.com/durrantlab/reqadence/blob/main/reqadence/api/rcsb/client.py)
 
 ## Development
 
