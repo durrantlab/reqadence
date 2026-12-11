@@ -9,6 +9,7 @@ import email.utils
 import json
 import random
 import time
+import traceback
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta
 
@@ -84,6 +85,7 @@ async def test_defaults(make_api):
     ],
 )
 def test_client_config_rejects_invalid_values(kwargs):
+    """Test that invalid ClientConfig values raise ValueError."""
     with pytest.raises(ValueError):
         ClientConfig(**kwargs)
 
@@ -157,6 +159,9 @@ async def test_default_headers(
     mock_origin,
     make_api,
 ):
+    """Test that the default Accept header matches the response format and permits
+    overrides.
+    """
     config = ClientConfig(response_format=response_format, headers=headers)
     assert config.response_format is member
     origin = mock_origin.reply()
@@ -189,6 +194,7 @@ async def test_classify(status, expected, make_api):
 
 
 async def test_retry_delay_advances_rng_in_order(make_api):
+    """Test that retry delays advance the seeded random generator in attempt order."""
     mirror = RetryPolicy(random_gen=random.Random(42))
     config = ClientConfig(retry_policy=RetryPolicy(random_gen=random.Random(42)))
     async with make_api(config=config) as api:
@@ -209,6 +215,7 @@ async def test_get_success_after_optional_retry(
     mock_origin,
     retrying_api,
 ):
+    """Test that a GET succeeds after the expected number of transient failures."""
     origin = mock_origin.fail_then_succeed(fail_times, status)
     async with retrying_api(origin) as api:
         resp = await api._get("thing")
@@ -221,7 +228,7 @@ async def test_get_success_after_optional_retry(
 async def test_retry_after_drives_delay(
     header_kind, sleep_recorder, mock_origin, retrying_api
 ):
-    """Honor numeric and HTTP-date Retry-After headers."""
+    """Honor numeric and HTTP-date Retry-After headers (with jitter)."""
     value = (
         "0"
         if header_kind == "seconds"
@@ -237,7 +244,7 @@ async def test_retry_after_drives_delay(
     if header_kind == "seconds":
         assert sleep_recorder.calls == [0.0]
     else:
-        assert 5 < sleep_recorder.calls[0] <= 10
+        assert 5 < sleep_recorder.calls[0] <= 11.0
 
 
 @pytest.mark.parametrize(
@@ -279,7 +286,7 @@ async def test_retry_exhaustion(
     else:
         assert exc.value.status_code is None
         assert exc.value.response is None
-        assert isinstance(exc.value.__cause__, failure)
+        assert isinstance(exc.value.original_error, failure)
 
 
 async def test_permanent_error_raises_immediately_and_keeps_response(
@@ -287,6 +294,7 @@ async def test_permanent_error_raises_immediately_and_keeps_response(
     mock_origin,
     retrying_api,
 ):
+    """Test that permanent errors preserve the response and are not retried."""
     payload = {"error": "no entry 9XYZ"}
     handler = mock_origin.reply(404, json=payload)
     async with retrying_api(handler) as api:
@@ -316,6 +324,7 @@ async def test_get_json_parse(mock_origin, retrying_api):
 
 
 async def test_context_manager_enters_self_and_closes(make_api):
+    """Test that the context manager returns the API and closes its HTTP client."""
     api = make_api()
     assert api._client.is_closed is False
     async with api as entered:
@@ -333,6 +342,7 @@ async def test_context_manager_enters_self_and_closes(make_api):
     ids=["authorization-header", "query-credential"],
 )
 def test_credentials_hidden_from_repr(kwargs):
+    """Test that configured credentials do not appear in the config representation."""
     assert SECRET not in repr(ClientConfig(**kwargs))
 
 
@@ -376,6 +386,7 @@ async def test_private_headers_stay_on_origin(
     mock_origin,
     make_api,
 ):
+    """Test that private headers are forwarded only to the configured origin."""
     private = {
         "Authorization": f"Bearer {SECRET}",
         "X-Api-Key": SECRET,
@@ -404,7 +415,7 @@ async def test_private_headers_stay_on_origin(
 @pytest.mark.parametrize(
     "value, attempt, expected",
     [
-        ("2.5", 1, 2.5),
+        ("2.5", 1, "jittered_2.5"),
         ("inf", 1, "backoff"),
         ("nan", 1, "backoff"),
         ("-5", 1, "backoff"),
@@ -416,6 +427,7 @@ async def test_private_headers_stay_on_origin(
     ],
 )
 async def test_retry_delay_policy(value, attempt, expected, make_api):
+    """Test that retry delays honor valid Retry-After values, jitter, and backoff limits."""
     mirror = RetryPolicy(random_gen=random.Random(42))
     cfg = ClientConfig(
         retry_policy=RetryPolicy(random_gen=random.Random(42), max_backoff=30.0)
@@ -427,6 +439,8 @@ async def test_retry_delay_policy(value, attempt, expected, make_api):
         delay = api._retry_delay(response, attempt=attempt)
     if expected == "backoff":
         expected = mirror.backoff_delay(attempt)
+    elif expected == "jittered_2.5":
+        expected = 2.5 + mirror.random_gen.uniform(0.0, min(1.0, 2.5 * 0.1))
     assert delay == expected
 
 
@@ -450,6 +464,9 @@ async def test_post_retry_rules(
     mock_origin,
     retrying_api,
 ):
+    """Test that POST retries depend on whether the server may have processed the
+    request.
+    """
     handler = mock_origin.fail_then_succeed(1, failure)
     async with retrying_api(handler) as api:
         if resent:
@@ -497,6 +514,10 @@ async def test_final_error_does_not_blame_earlier_attempt(
     mock_origin,
     retrying_api,
 ):
+    """Test that the final error and log describe the last attempt rather than an
+    earlier failure.
+    """
+
     def respond(n: int, request: httpx.Request) -> httpx.Response:
         if n == 1:
             raise httpx.ConnectError("booo", request=request)
@@ -549,6 +570,8 @@ async def test_gather_settled_preserves_results(count, failed_indices, retrying_
 
 
 async def test_gather_settled_still_raises_bugs():
+    """Test that gather_settled propagates exceptions that are not API errors."""
+
     async def buggy() -> None:
         raise RuntimeError("a bug, not an API failure")
 
@@ -580,6 +603,7 @@ async def test_concurrent_retries_keep_their_own_state(retrying_api):
 
 @pytest.mark.parametrize("path", ["entry/1", "/entry/1"])
 async def test_paths_join_the_base_path(path, mock_origin, make_api):
+    """Test that relative paths preserve the configured base URL path."""
     origin = mock_origin.reply()
     async with make_api(origin, base_url=f"{BASE_URL}/api/v1") as api:
         await api._get(path)
@@ -613,6 +637,7 @@ _ENTITY_BOMB = (
     ],
 )
 async def test_get_xml(content, expected_id, mock_origin, retrying_api):
+    """Test that valid XML is parsed and unusable or unsafe XML is rejected."""
 
     async with retrying_api(mock_origin.reply(content=content)) as api:
         if expected_id is None:
@@ -656,6 +681,9 @@ async def test_one_bad_byte_keeps_the_response(
 
 
 async def test_invalid_url_is_a_permanent_error(mock_origin, retrying_api):
+    """Test that an invalid URL produces a permanent error without losing other
+    results.
+    """
     async with retrying_api(mock_origin.reply(json={"ok": True})) as api:
         results = await gather_settled(api._get_json("a"), api._get_json("b\n"))
     assert results[0] == {"ok": True}
@@ -672,6 +700,9 @@ async def test_bad_json_body_keeps_the_batch(
     mock_origin,
     retrying_api,
 ):
+    """Test that unusable JSON produces a parse error while other requests still
+    succeed.
+    """
     if body == _TOO_DEEP:
         real_loads = json.loads
 
@@ -756,6 +787,10 @@ async def test_total_timeout_stops_a_slow_call_and_keeps_the_batch(
     sleep_recorder,
     make_api,
 ):
+    """Test that a total timeout stops a slow request without discarding successful
+    results.
+    """
+
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/slow":
             await asyncio.sleep(5)  # the server hangs
@@ -788,6 +823,7 @@ async def test_total_timeout_includes_the_waits_between_retries(mock_origin, mak
 
 
 async def test_expectation_reaches_only_its_own_request(retrying_api):
+    """Test that parsing expectations are isolated across concurrent requests."""
     seen: dict = {}
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -807,6 +843,7 @@ async def test_retry_after_longer_than_max_backoff_gives_up(
     mock_origin,
     retrying_api,
 ):
+    """Test that a Retry-After delay above max_backoff ends retries without sleeping."""
     handler = mock_origin.fail_then_succeed(99, 503, headers={"retry-after": "3600"})
     async with retrying_api(handler) as api:
         with pytest.raises(TransientAPIError) as exc:
@@ -827,12 +864,13 @@ async def test_requests_that_cannot_succeed_are_not_retried(
     mock_origin,
     retrying_api,
 ):
+    """Test that permanent request errors are raised without retries."""
     handler = mock_origin.fail_then_succeed(99, error)
     async with retrying_api(handler) as api:
         with pytest.raises(PermanentAPIError) as exc:
             await api._get("thing")
     assert handler.calls == 1 and sleep_recorder.calls == []
-    assert isinstance(exc.value.__cause__, error)
+    assert isinstance(exc.value.original_error, error)
 
 
 @pytest.mark.parametrize("loop", [False, True], ids=["success", "loop"])
@@ -864,6 +902,7 @@ async def test_redirect_rate_limiting(
 
 
 async def test_unresolved_redirect_is_a_permanent_error(mock_origin, retrying_api):
+    """Test that an unresolved redirect raises a permanent API error."""
     handler = mock_origin.reply(302)  # no Location
     async with retrying_api(handler) as api:
         with pytest.raises(PermanentAPIError) as exc:
@@ -1050,3 +1089,52 @@ async def test_query_credentials_never_reach_another_service(mock_origin, make_a
     assert "api_key" not in requests[0].url.params
     assert requests[0].url.params["q"] == "1"
     assert requests[1].url.params.get_list("api_key") == ["theirs"]
+
+
+@pytest.mark.parametrize(
+    "failure", [httpx.ConnectError, httpx.UnsupportedProtocol, httpx.InvalidURL]
+)
+async def test_transport_error_diagnostics_redact_credentials(
+    failure, retrying_api, log_lines
+):
+    """Test that request failures hide secrets in messages, logs and tracebacks."""
+
+    def respond(request):
+        assert request.url.params["api_key"] == SECRET
+        raise failure(f"Request failed at {request.url}")
+
+    url = f"https://example.test/entry?api_key={SECRET}"
+    async with retrying_api(respond, max_attempts=2) as api:
+        with pytest.raises(APIError) as exc:
+            await api._get(url)
+    assert isinstance(exc.value.original_error, failure)
+    assert exc.value.url == "https://example.test/entry"
+    assert SECRET not in str(exc.value) and SECRET not in repr(exc.value)
+    assert SECRET not in "".join(traceback.format_exception(exc.value))
+    assert all(SECRET not in line for line in log_lines)
+    assert exc.value.__cause__ is None
+
+
+async def test_retry_after_diagnostics_redact_untrusted_header(
+    mock_origin, retrying_api, log_lines
+):
+    """Test that an invalid Retry-After header is not copied into logs."""
+    origin = mock_origin.fail_then_succeed(1, 429, headers={"retry-after": SECRET})
+    async with retrying_api(origin) as api:
+        assert await api._get_json("entry") == {"ok": True}
+    assert any("Invalid Retry-After" in line for line in log_lines)
+    assert all(SECRET not in line for line in log_lines)
+
+
+async def test_parse_error_diagnostics_redact_credentials(
+    mock_origin, make_api, log_lines
+):
+    """Test that parser failures hide credentials while retaining diagnostics."""
+    origin = mock_origin.reply(200, content=b"not json")
+    async with make_api(origin) as api:
+        with pytest.raises(ResponseParseError) as exc:
+            await api._get_json(f"entry?api_key={SECRET}")
+    assert exc.value.url == "entry"
+    assert isinstance(exc.value.original_error, json.JSONDecodeError)
+    assert SECRET not in "".join(traceback.format_exception(exc.value))
+    assert all(SECRET not in line for line in log_lines)

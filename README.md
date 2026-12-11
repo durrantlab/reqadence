@@ -49,24 +49,63 @@ pixi shell
 
 ## Usage
 
+### RCSB Protein Data Bank client
+
 reqadence ships with `RCSBClient`, an async client for the
-[RCSB Protein Data Bank](https://www.rcsb.org/) with retries, rate limiting, and
-caching built in:
+[RCSB Protein Data Bank](https://www.rcsb.org/) with retries, rate limiting,
+response caching, and strict payload validation built in:
 
 ```python
 import asyncio
 
-from reqadence.api.rcsb import RCSBClient
+from reqadence.api.rcsb import Enrichment, RCSBClient
 
 
 async def main() -> None:
     async with RCSBClient() as rcsb:
+        # Fetch core entry metadata (or None if 404)
         entry = await rcsb.get_entry("6OAV")
+        if entry is None:
+            return
         print(entry.resolution)  # 1.939
         print(entry.r_factors)  # {"r_work": 0.2001, "r_free": 0.236}
 
+        # Enrich selectively (or omit `fields` for Enrichment.ALL)
+        await rcsb.enrich(
+            entry,
+            fields=Enrichment.LIGAND_CHEMISTRY | Enrichment.BINDING_AFFINITIES,
+        )
+        print(entry.ligand_smiles)  # {"M3A": {"smiles": ..., "stereo_smiles": ..., "inchikey": ...}}
+        print(entry.binding_affinities)  # {"1": [BindingAffinity(comp_id='M3A', ...)]}
+
 
 asyncio.run(main())
+```
+
+`RCSBClient` also supports one-step enriched retrieval (`get_enriched_entry`),
+per-instance ligand validation scores (`ligand_quality` / `Enrichment.LIGAND_QUALITY`),
+structure downloads with PDB-to-mmCIF fallback (`get_structure`), and direct
+chemical descriptor lookups (`get_ligand_smiles`, `get_ligand_inchikey`).
+
+### Building your own API client
+
+Subclass `BaseAPI` and optionally attach a `CachePolicy` (`AlwaysCachePolicy`
+or `RFCCachePolicy`):
+
+```python
+from reqadence.api import AlwaysCachePolicy, BaseAPI, JSONValue
+
+
+class MyServiceClient(BaseAPI):
+    def __init__(self) -> None:
+        cache = AlwaysCachePolicy(default_ttl=3600)
+        super().__init__(
+            "https://api.example.com/v1",
+            client_factory=cache.build_client_factory(),
+        )
+
+    async def get_item(self, item_id: str) -> JSONValue:
+        return await self._get_json(f"items/{item_id}")
 ```
 
 `RCSBClient` can also enrich entries with ligand and mutation data through

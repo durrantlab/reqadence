@@ -62,3 +62,20 @@ def test_response_message():
 def test_response_defaults_to_none():
     """If no response is provided, the response attribute should be None."""
     assert APIError("https://x/y", 500).response is None
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("https://example.test/x?key=SECRET&limit=5#SECRET", "https://example.test/x"),
+        ("https://user:SECRET@example.test:8443/x", "https://example.test:8443/x"),
+        ("core/entry/6oav?token=SECRET", "core/entry/6oav"),
+        ("https://[SECRET/x", "[invalid URL]"),
+    ],
+)
+def test_error_url_redacts_credentials(url, expected):
+    """Test that diagnostic URLs omit query values, userinfo and fragments."""
+    error = PermanentAPIError(url, 403)
+    assert error.url == expected
+    assert str(error) == f"{expected} (HTTP 403)"
+    assert "SECRET" not in repr(error)

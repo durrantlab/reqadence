@@ -8,7 +8,7 @@
 import asyncio
 import contextvars
 import time
-from collections.abc import Generator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -28,6 +28,12 @@ class CallState:
 
     limiter: AsyncLimiter
     """The rate limiter that requests reaching the network use."""
+
+    wait_cooldown: Callable[[], Awaitable[None]] | None = None
+    """Optional coroutine that waits out any active shared Retry-After cooldown."""
+
+    cooldown_seen: float = 0.0
+    """Highest shared cooldown deadline this call has already waited for."""
 
     answered: bool = False
     """Whether any request of the current attempt got a response, redirect hops
@@ -51,14 +57,22 @@ _REFRESH_CUTOFF: contextvars.ContextVar[float | None] = contextvars.ContextVar(
 
 
 @contextmanager
-def calling(limiter: AsyncLimiter) -> Generator[CallState, None, None]:
+def calling(
+    limiter: AsyncLimiter,
+    *,
+    wait_cooldown: Callable[[], Awaitable[None]] | None = None,
+) -> Generator[CallState, None, None]:
     """Mark the duration of one BaseAPI request call.
+
     Args:
         limiter: The rate limiter the call's network requests use.
+        wait_cooldown: Optional coroutine that waits out a shared Retry-After
+            cooldown before acquiring rate capacity.
+
     Yields:
         The call's state.
     """
-    state = CallState(limiter)
+    state = CallState(limiter, wait_cooldown=wait_cooldown)
     token = _CALL.set(state)
     try:
         yield state
@@ -94,10 +108,15 @@ def deadline(total_timeout: float | None) -> Generator[float | None, None, None]
 
 
 async def acquire_rate_capacity() -> None:
-    """Check the current call's rate limiter and wait for one token if it exists. Ensure that requests that are about to reach the network
-    respect the rate limit when caching is used, so that cache hits don't consume tokens."""
+    """Wait out any active shared cooldown, then wait for one rate-limit token.
+
+    Ensures requests about to reach the network respect both the shared
+    Retry-After cooldown and the rate limit while cache hits consume neither.
+    """
     state = _CALL.get()
     if state is not None:
+        if state.wait_cooldown is not None:
+            await state.wait_cooldown()
         await state.limiter.acquire()
 
 
